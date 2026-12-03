@@ -191,6 +191,13 @@ def _data_dirs():
 	"""
 	dirs = []
 
+	# Explicit override (the off-gateway harness; also usable on an
+	# unusual install layout).
+	from java.lang import System as JavaSystem
+	override = JavaSystem.getenv("IGN_TESTING_DATA_DIR")
+	if override:
+		dirs.append(str(override))
+
 	try:
 		qv = system.tag.readBlocking(
 			["[System]Gateway/SystemProperties/DataDirectory"])[0]
