@@ -392,9 +392,18 @@ impl Ctx {
 /// An `SftpTransport` over `root` as the data directory and the account home.
 #[cfg(unix)]
 pub fn sh_host(root: &Path) -> SftpTransport {
+    sh_host_with(root, Arc::new(TokioProcessRunner))
+}
+
+/// [`sh_host`] whose processes run through `runner`.
+#[cfg(unix)]
+pub fn sh_host_with(
+    root: &Path,
+    runner: Arc<dyn ignition_core::deploy::transport::process::ProcessRunner>,
+) -> SftpTransport {
     let shell = RemoteShell::local_sftp_server(
         &common::sftp_server::sftp_server_path(),
-        Arc::new(TokioProcessRunner),
+        runner,
         std::time::Duration::from_secs(120),
     )
     .local_exec();
@@ -2392,6 +2401,499 @@ async fn sh_commit_stops_when_its_time_budget_runs_out() {
     let restored = c.host.restore(&record).await.expect("restore");
     assert!(restored.failure.is_none(), "{restored:?}");
     assert_eq!(c.listing(), before, "restore returns the pre-run listing");
+}
+
+// ---- the gateway account's ACL entry (D-G1) -------------------------------------
+//
+// A Linux gateway can run as an account that is neither root nor the deploy
+// account (ssh lands as root, the gateway runs as `ignition`). `commit.sh` then
+// gives that account a named ACL entry on every file it puts in a collection
+// and on every directory it makes there. A developer machine has no `setfacl`
+// (macOS) and cannot hand a directory to another account, so these rows put
+// shims first on `sh`'s PATH: `ls -ldn` answers the owner uid, and `setfacl`
+// and `getfacl` record each call.
+
+/// The uid the shims make the gateway run as.
+#[cfg(unix)]
+const GATEWAY_UID: &str = "4242";
+
+/// A path whose two folders below `ignition` the commit has to make.
+#[cfg(unix)]
+const ACL_NEW: &str = "ignition/tag-group/fast/config.json";
+
+/// What the `getfacl` shim answers: an entry with effective `rw-` on a file and
+/// `rwx` on a directory, one whose effective rights lack `w`, and none at all.
+#[cfg(unix)]
+const ACL_RW_FILE: &str =
+    "# file: f\nuser::rw-\nuser:4242:rw-\ngroup::r--\nmask::rw-\nother::r--\n";
+#[cfg(unix)]
+const ACL_RW_DIR: &str = "# file: d\nuser::rwx\nuser:4242:rwx\ngroup::r-x\nmask::rwx\nother::r-x\ndefault:user::rwx\ndefault:user:4242:rwx\n";
+#[cfg(unix)]
+const ACL_RO_FILE: &str =
+    "# file: f\nuser::rw-\nuser:4242:rw-\t#effective:r--\ngroup::r--\nmask::r--\nother::r--\n";
+#[cfg(unix)]
+const ACL_RO_DIR: &str =
+    "# file: d\nuser::rwx\nuser:4242:rwx #effective:r-x\ngroup::r-x\nmask::r-x\nother::r-x\n";
+#[cfg(unix)]
+const ACL_NONE: &str = "# file: f\nuser::rw-\ngroup::r--\nother::r--\n";
+
+/// Every program `commit.sh` and its stub run, for a PATH that holds nothing
+/// else.
+#[cfg(unix)]
+const HOST_TOOLS: &[&str] = &[
+    "sh",
+    "cat",
+    "sha256sum",
+    "shasum",
+    "date",
+    "rm",
+    "cp",
+    "chmod",
+    "mv",
+    "mkdir",
+    "rmdir",
+    "ln",
+    "sleep",
+    "id",
+    "ls",
+    "dirname",
+];
+
+/// Runs the real processes with `dir` first on `sh`'s PATH, or, with `only`,
+/// as the whole of it (a host that lacks a program).
+#[cfg(unix)]
+struct ShimPath {
+    dir: PathBuf,
+    only: bool,
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl ignition_core::deploy::transport::process::ProcessRunner for ShimPath {
+    async fn run(
+        &self,
+        program: &std::ffi::OsStr,
+        args: &[std::ffi::OsString],
+        stdin: Option<Vec<u8>>,
+        timeout: std::time::Duration,
+    ) -> ignition_core::deploy::transport::process::ProcessOutput {
+        if self.only && program == "sh" {
+            let mut wrapped = vec![
+                std::ffi::OsString::from(format!("PATH={}", self.dir.display())),
+                std::ffi::OsString::from("/bin/sh"),
+            ];
+            wrapped.extend(args.iter().cloned());
+            return TokioProcessRunner
+                .run(std::ffi::OsStr::new("env"), &wrapped, stdin, timeout)
+                .await;
+        }
+        let (program, args) = common::posix_exec::shimmed_with(program, args, Some(&self.dir));
+        TokioProcessRunner
+            .run(&program, &args, stdin, timeout)
+            .await
+    }
+}
+
+/// Shims for a gateway that runs as `uid` (`""` keeps the real owner):
+/// `ls -ldn` answers that uid for any path, and `setfacl` and `getfacl` append
+/// each call to `setfacl.log` and `getfacl.log`. A `setfacl` line ends with
+/// the mode `ls -ld` shows for its last argument at that moment (`absent`
+/// when there is none), so a row sees which copy took the entry and that its
+/// mode was set first. `getfacl` answers what `file` or `dir` holds.
+#[cfg(unix)]
+fn acl_shims(uid: &str, file: &str, dir: &str) -> common::posix_exec::Shims {
+    let shims = common::posix_exec::Shims::new();
+    if !uid.is_empty() {
+        owner_shim(&shims, uid, "*");
+    }
+    shims.add(
+        "setfacl",
+        "for a; do p=$a; done\n\
+         m=$(\"$(real ls)\" -ld \"$p\" 2>/dev/null) && m=${m%% *} || m=absent\n\
+         echo \"$* $m\" >> \"$(dirname \"$0\")/setfacl.log\"",
+    );
+    shims.add(
+        "getfacl",
+        "for a; do p=$a; done\n\
+         echo \"$*\" >> \"$(dirname \"$0\")/getfacl.log\"\n\
+         if [ -d \"$p\" ]; then cat \"$(dirname \"$0\")/getfacl.dir\"; \
+         else cat \"$(dirname \"$0\")/getfacl.file\"; fi",
+    );
+    shims.data("getfacl.file", file);
+    shims.data("getfacl.dir", dir);
+    shims
+}
+
+/// An `ls` shim whose `-ldn` answers `uid` for a path matching the `case`
+/// pattern `pattern`, and the real owner for any other.
+#[cfg(unix)]
+fn owner_shim(shims: &common::posix_exec::Shims, uid: &str, pattern: &str) {
+    shims.add(
+        "ls",
+        &format!(
+            "case $1:$3 in -ldn:{pattern}) printf 'drwxr-xr-x 2 {uid} {uid} 64 Jan  1 00:00 %s\\n' \"$3\";; \
+             *) exec \"$(real ls)\" \"$@\";; esac"
+        ),
+    );
+}
+
+/// Each of `tools` that `shims` does not stand in for, linked to the real
+/// program, so the shim directory can be the whole PATH.
+#[cfg(unix)]
+fn link_tools(shims: &common::posix_exec::Shims, tools: &[&str]) {
+    for tool in tools {
+        let at = shims.path().join(tool);
+        if at.exists() {
+            continue;
+        }
+        let found = std::process::Command::new("sh")
+            .args(["-c", &format!("command -v {tool}")])
+            .output()
+            .expect("sh");
+        let target = String::from_utf8_lossy(&found.stdout).trim().to_string();
+        if found.status.success() && target.starts_with('/') {
+            std::os::unix::fs::symlink(&target, &at).expect("link");
+        }
+    }
+}
+
+/// The lines a shim logged, in order (none when it never ran).
+#[cfg(unix)]
+fn shim_log(shims: &common::posix_exec::Shims, name: &str) -> Vec<String> {
+    std::fs::read_to_string(shims.path().join(name))
+        .map(|text| text.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// The `setfacl` calls split into the readiness probe's (a `.ign-acl-` stage)
+/// and the rest.
+#[cfg(unix)]
+fn acl_calls(shims: &common::posix_exec::Shims) -> (Vec<String>, Vec<String>) {
+    shim_log(shims, "setfacl.log")
+        .into_iter()
+        .partition(|line| line.contains("/.ign-acl-"))
+}
+
+/// A [`Ctx::sh`] whose `sh` runs with the shims of `shims` (see [`ShimPath`]).
+#[cfg(unix)]
+fn sh_ctx_with(shims: &common::posix_exec::Shims, only: bool) -> Ctx {
+    let data = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(data.path().join("config/resources").join(MODE)).expect("collection");
+    let host = sh_host_with(
+        data.path(),
+        Arc::new(ShimPath {
+            dir: shims.path().to_path_buf(),
+            only,
+        }),
+    );
+    Ctx {
+        host: Box::new(host),
+        data,
+    }
+}
+
+/// The detail of a `transport_failed`.
+#[cfg(unix)]
+fn failed_detail(err: ignition_core::error::CoreError) -> String {
+    match err {
+        ignition_core::error::CoreError::TransportFailed { detail, .. } => detail,
+        other => panic!("expected transport_failed, got {other:?}"),
+    }
+}
+
+/// D-G1: a gateway that runs as an account that is neither root nor the
+/// deploy account gets a named ACL entry on each file the commit puts in
+/// place, set on the staged copy after its mode and before the move, and on
+/// each directory the commit makes, access and default; the directories that
+/// were already there are left alone. The commit first proves the step on a
+/// probe file and a probe directory in its own staging directory and removes
+/// them. The restore gives the copy it puts back the same entry.
+#[cfg(unix)]
+#[tokio::test]
+async fn sh_gateway_account_gets_an_acl_entry_on_what_the_commit_puts_in_place() {
+    use std::os::unix::fs::PermissionsExt;
+    let shims = acl_shims(GATEWAY_UID, ACL_RW_FILE, ACL_RW_DIR);
+    let c = sh_ctx_with(&shims, false);
+    c.seed(FILE_B, b"old b");
+    let before = c.listing();
+    let batch = c.batch(RUN, &[(FILE_B, b"new b"), (ACL_NEW, b"{}")], &[], None);
+    let prepared = c
+        .host
+        .prepare(&batch.spec, &batch.tree)
+        .await
+        .expect("prepare");
+    for rel in [FILE_B, ACL_NEW] {
+        let staged = c.staging_dir(RUN).join("files").join(rel);
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+    assert!(
+        shim_log(&shims, "setfacl.log").is_empty(),
+        "the upload and its verify set no ACL"
+    );
+
+    let report = c.host.commit(&prepared).await.expect("commit");
+    assert_eq!(report.phase, JournalPhase::Written, "{report:?}");
+    assert_eq!(report.moved, vec![0, 1], "{report:?}");
+    assert_eq!(c.listing().get(FILE_B), Some(&sha256_hex(b"new b")));
+    assert_eq!(c.listing().get(ACL_NEW), Some(&sha256_hex(b"{}")));
+
+    let staging = c.staging_dir(RUN).display().to_string();
+    let coll = c.collection().display().to_string();
+    let (probe, set) = acl_calls(&shims);
+    // the readiness probe: one file and one directory in the staging directory
+    assert_eq!(probe.len(), 2, "{probe:?}");
+    assert!(
+        probe
+            .iter()
+            .any(|l| l.starts_with("-P -m u:4242:rw ")
+                && l.contains(&format!("{staging}/.ign-acl-"))),
+        "the probe file: {probe:?}"
+    );
+    assert!(
+        probe
+            .iter()
+            .any(|l| l.starts_with("-P -m u:4242:rwx,d:u:4242:rwx ")
+                && l.contains(&format!("{staging}/.ign-acl-"))),
+        "the probe directory: {probe:?}"
+    );
+    let read_back = shim_log(&shims, "getfacl.log");
+    assert_eq!(read_back.len(), 2, "both read back: {read_back:?}");
+    assert!(read_back.iter().all(|l| l.contains("/.ign-acl-")));
+    assert!(
+        !tree_names(&c.staging_dir(RUN))
+            .iter()
+            .any(|n| n.contains(".ign-acl-")),
+        "the probe is removed"
+    );
+    // each file, on its staged copy, with the mode already 0644
+    for rel in [FILE_B, ACL_NEW] {
+        let want = format!("-P -m u:4242:rw {staging}/files/{rel} -rw-r--r--");
+        assert!(set.iter().any(|l| l.starts_with(&want)), "{want}: {set:?}");
+    }
+    // each directory the commit made, access and default
+    for rel in ["ignition/tag-group", "ignition/tag-group/fast"] {
+        let want = format!("-P -m u:4242:rwx,d:u:4242:rwx {coll}/{rel} d");
+        assert!(set.iter().any(|l| l.starts_with(&want)), "{want}: {set:?}");
+    }
+    assert_eq!(set.len(), 4, "only what the commit put in place: {set:?}");
+    assert!(
+        !tree_names(&c.collection())
+            .iter()
+            .any(|n| n.contains(".ign-")),
+        "nothing of the probe is in the collection"
+    );
+
+    // the restore removes the new file and puts the old one back through a
+    // copy that takes the entry before its move
+    std::fs::remove_file(shims.path().join("setfacl.log")).expect("rm log");
+    let record = c.record(RUN).expect("record");
+    let restored = c.host.restore(&record).await.expect("restore");
+    assert!(restored.failure.is_none(), "{restored:?}");
+    assert_eq!(c.listing(), before, "restore returns the pre-run listing");
+    let (probe, set) = acl_calls(&shims);
+    assert_eq!(
+        probe.len(),
+        2,
+        "the restore proves the step first: {probe:?}"
+    );
+    assert_eq!(set.len(), 1, "{set:?}");
+    assert!(
+        set[0].starts_with("-P -m u:4242:rw ") && set[0].contains("/restore.ign-tmp -rw-r--r--"),
+        "{set:?}"
+    );
+}
+
+/// D-G1: a commit that has to make the mode collection reads the gateway
+/// account from `config/resources` and gives that account the entry on the
+/// collection it makes and on every folder below it.
+#[cfg(unix)]
+#[tokio::test]
+async fn sh_gateway_account_gets_an_acl_entry_on_a_collection_the_commit_makes() {
+    let shims = acl_shims("", ACL_RW_FILE, ACL_RW_DIR);
+    // only config/resources is the gateway account's; everything else keeps
+    // its real owner, the deploy account
+    owner_shim(&shims, GATEWAY_UID, "*/config/resources");
+    let c = sh_ctx_with(&shims, false);
+    std::fs::remove_dir(c.collection()).expect("no collection");
+    let batch = c.batch(RUN, &[(FILE_A, b"{}")], &[], None);
+    let report = c.apply(&batch).await;
+    assert_eq!(report.phase, JournalPhase::Written, "{report:?}");
+    assert_eq!(c.listing().get(FILE_A), Some(&sha256_hex(b"{}")));
+
+    let coll = c.collection().display().to_string();
+    let (probe, set) = acl_calls(&shims);
+    assert_eq!(probe.len(), 2, "{probe:?}");
+    for rel in [
+        "",
+        "/ignition",
+        "/ignition/tag-provider",
+        "/ignition/tag-provider/default",
+    ] {
+        let want = format!("-P -m u:4242:rwx,d:u:4242:rwx {coll}{rel} d");
+        assert!(set.iter().any(|l| l.starts_with(&want)), "{want}: {set:?}");
+    }
+    assert_eq!(set.len(), 5, "four directories and the file: {set:?}");
+}
+
+/// D-G1, fail closed: with no `setfacl` on the host, the preflight probe
+/// reports it, and a commit refuses before its journal, its snapshot or any
+/// move; a restore that would put a file back refuses before it touches the
+/// journal. The upload and its verify need no ACL.
+#[cfg(unix)]
+#[tokio::test]
+async fn sh_gateway_account_without_setfacl_refuses_before_any_write() {
+    let shims = acl_shims(GATEWAY_UID, ACL_RW_FILE, ACL_RW_DIR);
+    std::fs::remove_file(shims.path().join("setfacl")).expect("no setfacl");
+    link_tools(&shims, HOST_TOOLS);
+    let c = sh_ctx_with(&shims, true);
+    c.seed(FILE_B, b"old b");
+    let before = (c.listing(), tree_names(&c.collection()));
+
+    let report = c.host.probe().await.expect("probe");
+    assert!(!report.writable, "{report:?}");
+    assert!(
+        report.problems.iter().any(|p| p.contains("setfacl")),
+        "{report:?}"
+    );
+
+    let batch = c.batch(RUN, &[(FILE_B, b"new b"), (ACL_NEW, b"{}")], &[], None);
+    let prepared = c
+        .host
+        .prepare(&batch.spec, &batch.tree)
+        .await
+        .expect("the upload needs no ACL");
+    let why = failed_detail(c.host.commit(&prepared).await.expect_err("no setfacl"));
+    assert!(why.contains("setfacl"), "{why}");
+    assert!(why.contains("nothing was changed"), "{why}");
+    assert!(c.journal().is_none(), "no journal");
+    assert!(!c.snapshot_dir(RUN).exists(), "no snapshot");
+    assert_eq!((c.listing(), tree_names(&c.collection())), before);
+    assert!(
+        shim_log(&shims, "getfacl.log").is_empty(),
+        "refused before the probe"
+    );
+
+    // a run committed while the host had setfacl, restored after it lost it
+    let full = acl_shims(GATEWAY_UID, ACL_RW_FILE, ACL_RW_DIR);
+    let with = sh_host_with(
+        c.root(),
+        Arc::new(ShimPath {
+            dir: full.path().to_path_buf(),
+            only: false,
+        }),
+    );
+    let batch = c.batch(RUN2, &[(FILE_B, b"new b")], &[], None);
+    let prepared = with
+        .prepare(&batch.spec, &batch.tree)
+        .await
+        .expect("prepare");
+    let report = with.commit(&prepared).await.expect("commit");
+    assert_eq!(report.phase, JournalPhase::Written, "{report:?}");
+    let record = c.record(RUN2).expect("record");
+    let why = failed_detail(c.host.restore(&record).await.expect_err("no setfacl"));
+    assert!(why.contains("setfacl"), "{why}");
+    assert!(why.contains("nothing was changed"), "{why}");
+    assert_eq!(
+        c.journal().expect("journal").phase,
+        JournalPhase::Written,
+        "the journal is not moved to restoring"
+    );
+    assert_eq!(c.listing().get(FILE_B), Some(&sha256_hex(b"new b")));
+}
+
+/// D-G1, fail closed: an entry that `getfacl` does not read back with
+/// effective write access (on the probe file or the probe directory), or not
+/// at all, is reported by the probe and refuses the commit before any write.
+#[cfg(unix)]
+#[tokio::test]
+async fn sh_gateway_account_without_effective_write_refuses_before_any_write() {
+    for (file, dir, label) in [
+        (ACL_RO_FILE, ACL_RW_DIR, "file r--"),
+        (ACL_RW_FILE, ACL_RO_DIR, "directory r-x"),
+        (ACL_NONE, ACL_RW_DIR, "no entry"),
+    ] {
+        let shims = acl_shims(GATEWAY_UID, file, dir);
+        let c = sh_ctx_with(&shims, false);
+        c.seed(FILE_B, b"old b");
+        let before = (c.listing(), tree_names(&c.collection()));
+        let report = c.host.probe().await.expect("probe");
+        assert!(!report.writable, "{label}: {report:?}");
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.contains("effective write access")),
+            "{label}: {report:?}"
+        );
+        let batch = c.batch(RUN, &[(FILE_B, b"new b")], &[], None);
+        let prepared = c
+            .host
+            .prepare(&batch.spec, &batch.tree)
+            .await
+            .expect("prepare");
+        let why = failed_detail(c.host.commit(&prepared).await.expect_err(label));
+        assert!(why.contains("effective write access"), "{label}: {why}");
+        assert!(why.contains("nothing was changed"), "{label}: {why}");
+        assert!(c.journal().is_none(), "{label}: no journal");
+        assert_eq!(
+            (c.listing(), tree_names(&c.collection())),
+            before,
+            "{label}"
+        );
+        let (_, set) = acl_calls(&shims);
+        assert!(set.is_empty(), "{label}: only the probe: {set:?}");
+        assert!(
+            !tree_names(&c.staging_dir(RUN))
+                .iter()
+                .any(|n| n.contains(".ign-acl-")),
+            "{label}: the probe is removed"
+        );
+    }
+}
+
+/// D-G1: a gateway that runs as root, or as the deploy account itself, needs no
+/// entry. The probe, the commit and the restore call neither `setfacl` nor
+/// `getfacl`, and a host that has neither works exactly as before.
+#[cfg(unix)]
+#[tokio::test]
+async fn sh_gateway_account_root_or_deploy_account_sets_no_acl() {
+    async fn round_trip(c: &Ctx, label: &str) {
+        let report = c.host.probe().await.expect("probe");
+        assert!(report.writable, "{label}: {report:?}");
+        c.seed(FILE_B, b"old b");
+        let before = c.listing();
+        let batch = c.batch(RUN, &[(FILE_B, b"new b"), (ACL_NEW, b"{}")], &[], None);
+        let report = c.apply(&batch).await;
+        assert_eq!(report.phase, JournalPhase::Written, "{label}: {report:?}");
+        assert_eq!(report.moved, vec![0, 1], "{label}");
+        let record = c.record(RUN).expect("record");
+        let restored = c.host.restore(&record).await.expect("restore");
+        assert!(restored.failure.is_none(), "{label}: {restored:?}");
+        assert_eq!(c.listing(), before, "{label}");
+    }
+    // "" keeps the real owner of the temp directory: the deploy account
+    for uid in ["0", ""] {
+        let label = format!("uid {uid:?}");
+        let shims = acl_shims(uid, ACL_RW_FILE, ACL_RW_DIR);
+        let c = sh_ctx_with(&shims, false);
+        round_trip(&c, &label).await;
+        assert!(
+            shim_log(&shims, "setfacl.log").is_empty(),
+            "{label}: no setfacl call"
+        );
+        assert!(
+            shim_log(&shims, "getfacl.log").is_empty(),
+            "{label}: no getfacl call"
+        );
+
+        let bare = acl_shims(uid, ACL_RW_FILE, ACL_RW_DIR);
+        for tool in ["setfacl", "getfacl"] {
+            std::fs::remove_file(bare.path().join(tool)).expect("rm tool");
+        }
+        link_tools(&bare, HOST_TOOLS);
+        let c = sh_ctx_with(&bare, true);
+        round_trip(&c, &format!("{label} without setfacl or getfacl")).await;
+    }
 }
 
 // ---- the PowerShell script host (23-20) ---------------------------------------

@@ -4316,6 +4316,20 @@ list right on `data`, `deploy plan` stops with `transport_failed`
 (`remote readdir(".../data/"): Permission denied`) because the read half lists
 every ancestor to refuse a symlink on the path.
 
+When the gateway runs as an account that is neither root nor the deploy account
+(the owner of the mode collection, or of `config/resources` before the
+collection exists; for example ssh lands as root and the gateway runs as
+`ignition`), `commit.sh` gives that account a named ACL entry on what it writes
+(D-G1): `u:<gateway-account>:rw` on each file it puts in a collection, set
+before the file is moved into place, and `u:<gateway-account>:rwx` with its
+default form on each directory it makes. Without it the gateway could read a
+file ign wrote but not save it again. That needs `setfacl` and `getfacl` on the
+host (the `acl` package): the `write_host` probe reports `gateway_acl_tools`
+when they are missing, or `gateway_acl_write` when an entry would not read back
+with effective write access, and commit, mirror and a restore that puts a file
+back refuse before their first write. A gateway that runs as root or as the
+deploy account needs no step and no `acl` package.
+
 **Project deploys (`deploy projects`).** The `.git` probe of
 [`deploy projects`](#deploy-projects) needs only the **list** right (read and
 execute on Linux, `ReadAndExecute` on Windows) on `data/projects` and on each

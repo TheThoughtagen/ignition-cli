@@ -790,6 +790,24 @@ pub(crate) fn core_probe_problem(code: &str) -> Option<String> {
     Some(text)
 }
 
+/// The text of a `commit.sh` code about the gateway account's ACL entry
+/// (D-G1), or `None` for any other code. The probe reports the same codes the
+/// operations refuse with before their first write.
+pub(crate) fn gateway_acl_problem(code: &str) -> Option<&'static str> {
+    match code {
+        "gateway_acl_tools" => Some(
+            "the gateway runs as an account that is neither root nor the deploy account, so ign gives it a named ACL entry, and the host has no setfacl or getfacl (install the acl package)",
+        ),
+        "gateway_acl_write" => Some(
+            "a named ACL entry would not give the gateway account effective write access (an ACL mask or a file system without ACL support)",
+        ),
+        "gateway_acl_probe" => {
+            Some("the ACL probe could not be made in the deploy account's ign-deploy directory")
+        }
+        _ => None,
+    }
+}
+
 /// The shallowest path a mirror touches: `<module>/<type>/<name>`.
 pub(crate) const MIRROR_MIN_COMPONENTS: usize = 3;
 
