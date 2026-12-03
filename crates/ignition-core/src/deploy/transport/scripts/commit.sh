@@ -24,12 +24,31 @@
 # ASCII JSON whose per-entry results are indices into the work list (a removed
 # directory is [delete index, levels]). POSIX sh only.
 #
+# The gateway account (D-G1). The owner uid of COLLECTION (of
+# config/resources while the collection does not exist yet) is the account the
+# gateway runs as. When that account is neither root nor the account this
+# script runs as (`id -u`), it is given an explicit named ACL entry: each file
+# put in a collection or in core gets u:<uid>:rw, set on the staged or restore
+# copy after its mode and before the move, so it is never in place without it,
+# and each directory made there gets u:<uid>:rwx and the default
+# d:u:<uid>:rwx. setfacl is physical (-P), so a symlink argument is skipped,
+# never followed. Before anything is written, probe, commit, mirror and a
+# restore that puts a file back prove the step on a probe file and a probe
+# directory in a private stage of their own directory, never in a collection:
+# setfacl and getfacl exist, and getfacl reads the entry back with effective
+# write access. A refusal is gateway_acl_tools, gateway_acl_write or
+# gateway_acl_probe. When the gateway account is root or this account, none of
+# this runs and nothing new is needed.
+#
 # Operation order and rules are the local host's (deploy/apply/host.rs).
 # Residual, recorded in the plan as FA-23-05: a shell cannot open a path
 # relative to a descriptor, so each check below walks the path with `[ -L ]`
 # and acts on it a moment later; a writer with access to the collection can
-# race that gap. File modes (0644, directories 0755) and `mv` across file
-# systems are proven only against a local Linux-style shell.
+# race that gap, and a directory is given its ACL entry by path a moment
+# after it is made, in the same way. File modes (0644, directories 0755) and
+# `mv` across file systems are proven only against a local Linux-style shell;
+# across file systems `mv` copies the file, and the entry with it only as far
+# as `mv` copies ACLs.
 
 # shellcheck disable=SC2015
 set -eu
@@ -279,6 +298,145 @@ has_entries() {
     fi
   done
   return 1
+}
+
+# ---- the gateway account (D-G1) -----------------------------------------------
+
+# gateway_account: GU becomes the owner uid of the mode collection, or of
+# config/resources while the collection does not exist, and ACL becomes 1 when
+# that account is neither root nor this one. An owner that cannot be read
+# leaves ACL 0, as the .git restore does.
+gateway_account() {
+  GU='' ACL=0
+  for _g in "$CO" "${CO%/*}"; do
+    if real_dir "$_g"; then
+      _ls=$(ls -ldn -- "$_g" 2>/dev/null) || _ls=''
+      set -f
+      # shellcheck disable=SC2086
+      set -- $_ls
+      set +f
+      GU=${3:-}
+      break
+    fi
+  done
+  case $GU in
+    '' | *[!0-9]*)
+      GU=''
+      return 0
+      ;;
+  esac
+  _me=$(id -u 2>/dev/null) || _me=''
+  if [ "$GU" != 0 ] && [ "$GU" != "$_me" ]; then
+    ACL=1
+  fi
+  return 0
+}
+
+# acl_entry PATH: AENTRY becomes the line of getfacl's numeric listing of PATH
+# that names the gateway account, empty when there is none.
+acl_entry() {
+  AENTRY=''
+  _out=$(getfacl -n -p "$1" 2>/dev/null) || _out=''
+  _oldifs=$IFS
+  IFS=$NL
+  set -f
+  for _l in $_out; do
+    case $_l in
+      "user:$GU:"*)
+        AENTRY=$_l
+        break
+        ;;
+    esac
+  done
+  set +f
+  IFS=$_oldifs
+}
+
+# acl_writes LINE: LINE is the entry user:GU:rw.. and its effective rights,
+# when getfacl shows them after a space or a tab, keep w (WR-B4).
+acl_writes() {
+  case $1 in
+    "user:$GU:rw"*) ;;
+    *) return 1 ;;
+  esac
+  case $1 in
+    *'#effective:'?w*) return 0 ;;
+    *'#effective:'*) return 1 ;;
+  esac
+  return 0
+}
+
+# acl_ready: the step can work, proven as the .git probe's ag() proves it:
+# setfacl and getfacl exist, and in a stage made in this script's own
+# directory with `mkdir -m 700` (atomic, refused when anything is at its name,
+# so a planted link is never followed) an empty probe file takes u:GU:rw and
+# the stage u:GU:rwx with its default, and getfacl reads both back with
+# effective write access. Otherwise ACLERR becomes gateway_acl_tools,
+# gateway_acl_write or gateway_acl_probe and the status is 1. The stage is
+# removed either way.
+acl_ready() {
+  ACLERR=''
+  if ! command -v setfacl >/dev/null 2>&1 || ! command -v getfacl >/dev/null 2>&1; then
+    ACLERR=gateway_acl_tools
+    return 1
+  fi
+  _as=$ST/.ign-acl-$$
+  _af=$_as/p
+  if ! mkdir -m 700 -- "$_as" 2>/dev/null; then
+    ACLERR=gateway_acl_probe
+    return 1
+  fi
+  if ! (
+    set -C
+    : >"$_af"
+  ) 2>/dev/null; then
+    ACLERR=gateway_acl_probe
+  elif ! setfacl -P -m "u:$GU:rw" "$_af" 2>/dev/null ||
+    ! setfacl -P -m "u:$GU:rwx,d:u:$GU:rwx" "$_as" 2>/dev/null; then
+    ACLERR=gateway_acl_write
+  else
+    acl_entry "$_af"
+    acl_writes "$AENTRY" || ACLERR=gateway_acl_write
+    acl_entry "$_as"
+    acl_writes "$AENTRY" || ACLERR=gateway_acl_write
+  fi
+  rm -f -- "$_af"
+  rmdir -- "$_as" 2>/dev/null || :
+  [ -z "$ACLERR" ]
+}
+
+# acl_gate: before the first write of an operation, find the gateway account
+# and, when it needs its entry, refuse unless acl_ready proves the step.
+# Nothing has been written when it refuses.
+acl_gate() {
+  gateway_account
+  [ "$ACL" -eq 1 ] || return 0
+  acl_ready && return 0
+  case $ACLERR in
+    gateway_acl_tools)
+      refuse gateway_acl_tools "the gateway account needs a named ACL entry and the host has no setfacl or getfacl"
+      ;;
+    gateway_acl_write)
+      refuse gateway_acl_write "a named ACL entry would not give the gateway account effective write access"
+      ;;
+    *)
+      refuse gateway_acl_probe "the ACL probe could not be made in the deploy account's directory"
+      ;;
+  esac
+}
+
+# acl_file FILE: the gateway account's entry on a copy about to be moved into
+# place. Nothing when ACL is 0.
+acl_file() {
+  [ "$ACL" -eq 1 ] || return 0
+  setfacl -P -m "u:$GU:rw" "$1" 2>/dev/null
+}
+
+# acl_dir DIR: the gateway account's entry, access and default, on a
+# directory this script just made. Nothing when ACL is 0.
+acl_dir() {
+  [ "$ACL" -eq 1 ] || return 0
+  setfacl -P -m "u:$GU:rwx,d:u:$GU:rwx" "$1" 2>/dev/null
 }
 
 # ---- the work list --------------------------------------------------------------
@@ -616,6 +774,7 @@ KIND=''
 LIVE=''
 DEPTH=1
 SRCDIR=''
+GU='' ACL=0 ACLERR='' AENTRY=''
 
 
 fail_json() {
@@ -712,7 +871,9 @@ snapshot_all() {
 }
 
 # make_parents REL [BASE]: create the directories above BASE/REL (BASE is CO
-# when not given) that are missing. BASE itself is never created here.
+# when not given) that are missing, each with the gateway account's entry
+# (D-G1). BASE itself is never created here. 1 when a directory cannot be
+# made, 2 when it cannot take the entry.
 make_parents() {
   _dir=${1%/*}
   _cur=${2:-$CO}
@@ -735,11 +896,13 @@ make_parents() {
       return 1
     fi
     mkdir -- "$_cur" || return 1
+    acl_dir "$_cur" || return 2
   done
   return 0
 }
 
-# ensure_collection: the mode collection exists (created when missing).
+# ensure_collection: the mode collection exists (created when missing, with
+# the gateway account's entry, D-G1).
 ensure_collection() {
   if [ -L "$CO" ]; then
     return 1
@@ -751,7 +914,8 @@ ensure_collection() {
   if [ ! -d "$_res" ] || [ -L "$_res" ]; then
     return 1
   fi
-  mkdir -- "$CO"
+  mkdir -- "$CO" || return 1
+  acl_dir "$CO"
 }
 
 # over_budget WHAT: the commit's time budget is spent. Sets FAIL (naming WHAT,
@@ -798,12 +962,26 @@ move_one() {
     FAIL="write $_i: the staged copy is the target itself"
     return 1
   fi
-  if ! make_parents "$_rel" "$_base"; then
-    FAIL="write $_i: cannot create the directories"
-    return 1
-  fi
+  make_parents "$_rel" "$_base" && _mp=0 || _mp=$?
+  case $_mp in
+    0) ;;
+    2)
+      FAIL="write $_i: cannot give the gateway account access to a new directory"
+      return 1
+      ;;
+    *)
+      FAIL="write $_i: cannot create the directories"
+      return 1
+      ;;
+  esac
   if ! chmod 644 "$_src"; then
     FAIL="write $_i: cannot set the file mode"
+    return 1
+  fi
+  # after the mode (chmod rewrites the mask an entry is limited by), before
+  # the move, so the file is never in place without it (D-G1)
+  if ! acl_file "$_src"; then
+    FAIL="write $_i: cannot give the gateway account access to the file"
     return 1
   fi
   _attempt=0
@@ -1019,15 +1197,28 @@ restore_one() {
       return 1
     fi
   else
-    if ! make_parents "$_rel" "$_base"; then
-      FAIL="restore $_i: cannot create the directories"
-      return 1
-    fi
+    make_parents "$_rel" "$_base" && _mp=0 || _mp=$?
+    case $_mp in
+      0) ;;
+      2)
+        FAIL="restore $_i: cannot give the gateway account access to a new directory"
+        return 1
+        ;;
+      *)
+        FAIL="restore $_i: cannot create the directories"
+        return 1
+        ;;
+    esac
     _tmp=$ST/restore.ign-tmp
     rm -f -- "$_tmp"
     if ! cp -- "$_snap" "$_tmp" || ! chmod 644 "$_tmp"; then
       rm -f -- "$_tmp"
       FAIL="restore $_i: cannot stage the restore copy"
+      return 1
+    fi
+    if ! acl_file "$_tmp"; then
+      rm -f -- "$_tmp"
+      FAIL="restore $_i: cannot give the gateway account access to the restore copy"
       return 1
     fi
     _attempt=0
@@ -1082,9 +1273,6 @@ op_restore() {
     refuse no_snapshot "the run has no snapshot on this host"
   fi
   journal_unchanged || refuse journal_changed "the journal changed since it was read"
-  if ! replace_with "$ST/journal.restoring.json" "$DE/journal.json"; then
-    refuse journal "the journal could not be set to restoring"
-  fi
   CREATED=''
   _needs_coll=0
   _needs_core=0
@@ -1096,6 +1284,14 @@ op_restore() {
       esac
     fi
   done <"$WORK"
+  # a restore that puts a file back proves the gateway account's entry first
+  # (D-G1); one that only removes files needs none
+  if [ "$_needs_coll" -eq 1 ] || [ "$_needs_core" -eq 1 ]; then
+    acl_gate
+  fi
+  if ! replace_with "$ST/journal.restoring.json" "$DE/journal.json"; then
+    refuse journal "the journal could not be set to restoring"
+  fi
   if [ "$_needs_coll" -eq 1 ] && ! ensure_collection; then
     FAIL="the mode collection could not be created"
     report restoring
@@ -1264,6 +1460,13 @@ op_probe() {
       _add core_missing
     fi
   fi
+  # D-G1: a gateway account that is neither root nor this one needs its entry
+  # on what a run writes; prove the step can work, in this call's own
+  # directory, never in a collection
+  gateway_account
+  if [ "$ACL" -eq 1 ] && ! acl_ready; then
+    _add "$ACLERR"
+  fi
   _ok=1
   for _d in "${DE%/*/*}" "${DE%/*}" "$DE"; do
     if [ -L "$_d" ]; then
@@ -1423,6 +1626,7 @@ op_mirror() {
   check_roots
   srcdir
   mirror_precheck
+  acl_gate
   if ! ensure_collection; then
     refuse resources "the mode collection could not be created"
   fi
@@ -1459,6 +1663,8 @@ op_commit() {
   if ! verify_staged; then
     refuse staged "a staged file does not match the work list" "\"bad\":[$BAD]"
   fi
+  # 0. the gateway account's entry can be given (D-G1), before any write
+  acl_gate
   # 1. the journal, exclusively; an existing one refuses
   create_journal "$ST/journal.snapshotting.json" && _created=0 || _created=$?
   case $_created in

@@ -599,7 +599,9 @@ impl SftpTransport {
                     ),
                 )
             }
-            _ => match crate::deploy::transport::core_probe_problem(code) {
+            _ => match crate::deploy::transport::core_probe_problem(code)
+                .or_else(|| crate::deploy::transport::gateway_acl_problem(code).map(str::to_string))
+            {
                 Some(text) => self.mirror_fail(op, format!("{text}; nothing was changed")),
                 None => {
                     self.mirror_fail(op, format!("the host refused: {detail} ({})", plain(code)))
@@ -903,11 +905,14 @@ impl SftpTransport {
                     .to_string()
             }
             "coll_not_dir" => format!("the {mode} collection is not a directory"),
-            _ => format!(
-                "the host refused: {} ({})",
-                plain(value.get("detail").and_then(Value::as_str).unwrap_or("")),
-                plain(code)
-            ),
+            _ => match crate::deploy::transport::gateway_acl_problem(code) {
+                Some(text) => format!("{text}; nothing was changed"),
+                None => format!(
+                    "the host refused: {} ({})",
+                    plain(value.get("detail").and_then(Value::as_str).unwrap_or("")),
+                    plain(code)
+                ),
+            },
         };
         self.mirror_fail(OP, detail)
     }
@@ -1060,9 +1065,11 @@ fn probe_problem(code: &str) -> String {
         "deploy_uncreatable" => "the ign-deploy directory cannot be created or opened",
         "deploy_unwritable" => "the ign-deploy directory is not writable",
         _ => {
-            return crate::deploy::transport::core_probe_problem(code).unwrap_or_else(|| {
-                "the host reported a problem this build does not know".to_string()
-            });
+            return crate::deploy::transport::core_probe_problem(code)
+                .or_else(|| crate::deploy::transport::gateway_acl_problem(code).map(str::to_string))
+                .unwrap_or_else(|| {
+                    "the host reported a problem this build does not know".to_string()
+                });
         }
     }
     .to_string()
@@ -1866,6 +1873,23 @@ mod tests {
         );
         assert_eq!(
             probe_problem("core_tags_unsafe:tag-group"),
+            "the host reported a problem this build does not know"
+        );
+    }
+
+    /// D-G1: each gateway-account ACL code has a text naming its cause.
+    #[test]
+    fn gateway_acl_probe_codes_name_the_cause() {
+        for (code, cause) in [
+            ("gateway_acl_tools", "no setfacl or getfacl"),
+            ("gateway_acl_write", "effective write access"),
+            ("gateway_acl_probe", "ACL probe could not be made"),
+        ] {
+            let text = probe_problem(code);
+            assert!(text.contains(cause), "{code}: {text}");
+        }
+        assert_eq!(
+            probe_problem("gateway_acl_other"),
             "the host reported a problem this build does not know"
         );
     }
