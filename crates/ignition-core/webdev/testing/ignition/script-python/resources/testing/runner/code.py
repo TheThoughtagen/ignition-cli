@@ -25,6 +25,10 @@ from java.io import File
 
 PROJECT_NAME = "__IGN_CLI_PROJECT__"
 
+# The framework's version. Bump on any behaviour change; ign and the
+# Git module report it so mismatched copies are visible.
+FRAMEWORK_VERSION = "2.0.0"
+
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -40,7 +44,7 @@ def run_all(base_package=""):
 	Returns:
 		dict: {passed, failed, skipped, errors, duration_ms, results: [...]}
 	"""
-	modules = _discover_test_modules()
+	modules = discover(PROJECT_NAME, True)
 
 	if base_package:
 		modules = [m for m in modules if m.startswith(base_package)]
@@ -219,61 +223,110 @@ def _data_dirs():
 	return dirs
 
 
-def _script_bases():
-	"""Every project's script-python base directory (8.3 resources
-	container when present, 8.1 bare collection otherwise).
+def _projects_roots():
+	"""Every existing `<data>/projects` directory, best data dir first."""
+	roots = []
+	for data_dir in _data_dirs():
+		root = File(data_dir, "projects")
+		if root.isDirectory():
+			roots.append(root)
+	return roots
 
-	Bases cover ALL projects on the gateway - tests are found in the
-	current project and any parent/sibling projects, matching how
-	project inheritance makes scripts available at runtime.
+
+def _project_dir(project):
+	"""The on-disk folder of a project (by folder name), or None."""
+	for root in _projects_roots():
+		candidate = File(root, project)
+		if candidate.isDirectory():
+			return candidate
+	return None
+
+
+def _project_parent(project_dir):
+	"""The `parent` named in a project's project.json, or None."""
+	import json
+	descriptor = File(project_dir, "project.json")
+	if not descriptor.isFile():
+		return None
+	try:
+		handle = open(descriptor.getAbsolutePath())
+		try:
+			parent = json.load(handle).get("parent")
+		finally:
+			handle.close()
+	except Exception:
+		return None
+	return parent or None
+
+
+def _project_chain(project, include_inherited=False):
+	"""The projects whose tests are in scope, nearest first.
+
+	The project itself, then (with include_inherited) its ancestors via
+	project.json `parent`. Stops at a parent that is not on disk and at
+	a cycle, so a hand-edited project.json can never hang discovery.
 
 	Returns:
-		list[str]: Absolute script-python base paths (module names are
-		relative to THESE).
+		list[str]: Project folder names.
+	"""
+	if not project:
+		raise ValueError("project is required")
+	chain = [project]
+	if not include_inherited:
+		return chain
+	current = project
+	while True:
+		project_dir = _project_dir(current)
+		if project_dir is None:
+			break
+		parent = _project_parent(project_dir)
+		if not parent or parent in chain or _project_dir(parent) is None:
+			break
+		chain.append(parent)
+		current = parent
+	return chain
+
+
+def _script_bases(chain):
+	"""Script-python base directories for the given projects, in chain
+	order (8.3 resources container when present, 8.1 bare collection
+	otherwise). Dotted module paths are relative to THESE.
+
+	Returns:
+		list[str]: Absolute script-python base paths.
 	"""
 	bases = []
-
-	for data_dir in _data_dirs():
-		gateway_projects_root = File(data_dir, "projects")
-		if not gateway_projects_root.isDirectory():
+	for project in chain:
+		project_dir = _project_dir(project)
+		if project_dir is None:
 			continue
-		for project_dir in (gateway_projects_root.listFiles() or []):
-			if not project_dir.isDirectory():
-				continue
-			script_path = File(project_dir, "ignition/script-python")
-			if not script_path.exists():
-				continue
-			# 8.1 layout: modules sit DIRECTLY under script-python.
-			# 8.3 layout: modules sit under the script-python/resources
-			# container (the on-disk spelling of the resource-folder
-			# layout - live-verified 8.3.6). Base the walk - and thus
-			# the computed dotted module paths - on whichever exists.
-			resources_path = File(script_path, "resources")
-			base = resources_path if resources_path.exists() else script_path
-			bases.append(base.getAbsolutePath())
-
+		script_path = File(project_dir, "ignition/script-python")
+		if not script_path.exists():
+			continue
+		# 8.1 layout: modules sit DIRECTLY under script-python.
+		# 8.3 layout: modules sit under the script-python/resources
+		# container (live-verified 8.3.6).
+		resources_path = File(script_path, "resources")
+		base = resources_path if resources_path.exists() else script_path
+		bases.append(base.getAbsolutePath())
 	return bases
 
 
-def _discover_test_modules():
-	"""Walk the script library filesystem to find __tests__/code.py modules.
+def discover(project, include_inherited=False):
+	"""List the test modules in scope for a project. Never runs a test.
 
-	Looks for both __tests__ (lowercase, new convention) and __TESTS__
-	(uppercase, legacy convention) directories containing code.py.
+	Args:
+		project: Project folder name (required).
+		include_inherited: Also include the project's ancestors' tests.
+		                   A child module shadows a same-path ancestor one.
 
 	Returns:
-		list[str]: Dotted module paths (e.g. ["core.mes.changeover.__tests__"])
+		list[str]: Sorted dotted module paths.
 	"""
 	modules = []
 	seen = set()
-
-	for base_dir in _script_bases():
-		base_file = File(base_dir)
-		if not base_file.exists():
-			continue
-
-		_walk_for_tests(base_file, base_dir, modules, seen)
-
+	for base_dir in _script_bases(_project_chain(project, include_inherited)):
+		_walk_for_tests(File(base_dir), base_dir, modules, seen)
 	return sorted(modules)
 
 
@@ -345,7 +398,7 @@ def _import_module(module_path):
 		if module_path in sys.modules:
 			return sys.modules[module_path]
 		rel_path = "/".join(parts)
-		for base_dir in _script_bases():
+		for base_dir in _script_bases(_project_chain(PROJECT_NAME, True)):
 			code_file = File(File(base_dir, rel_path), "code.py")
 			if code_file.exists():
 				source = open(code_file.getAbsolutePath()).read()

@@ -156,7 +156,7 @@ def doPost(request, session):
 			pass  # Fall through to query string params if body is not valid JSON
 
 	if discover:
-		modules = testing.runner._discover_test_modules()
+		modules = testing.runner.discover(PROJECT_NAME, True)
 		return {"json": {
 			"discovered_modules": modules,
 			"count": len(modules),
