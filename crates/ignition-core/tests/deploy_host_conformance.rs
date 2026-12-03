@@ -2845,6 +2845,60 @@ async fn sh_gateway_account_entry_never_follows_a_swapped_symlink() {
     );
 }
 
+/// D-G1: the collection itself is no anchor once it has been swapped. Here the
+/// account that owns `config/resources`, as soon as `ignition/tag-group` is
+/// made, moves the mode collection aside and puts a symlink in its place to an
+/// outside directory whose path also ends in `config/resources/<mode>` and
+/// holds a real `ignition/tag-group`. The physical path of `config/resources`
+/// is recorded when the gateway account is read, so the next directory is
+/// refused instead of being made and given the entry outside.
+#[cfg(unix)]
+#[tokio::test]
+async fn sh_gateway_account_entry_never_follows_a_swapped_collection() {
+    let shims = acl_shims(GATEWAY_UID, ACL_RW_FILE, ACL_RW_DIR);
+    let outside = tempfile::tempdir().expect("outside");
+    let other = outside.path().join("config/resources").join(MODE);
+    std::fs::create_dir_all(other.join("ignition/tag-group")).expect("outside collection");
+    let out = physical(outside.path());
+    let other_coll = physical(&other);
+    // after the first directory made below `ignition`, swap the collection once
+    shims.add(
+        "mkdir",
+        &format!(
+            "\"$(real mkdir)\" \"$@\" || exit $?\n\
+             for a; do p=$a; done\n\
+             case $p in */*) d=${{p%/*}} ;; *) d=. ;; esac\n\
+             d=$(cd -P -- \"$d\" && pwd -P)\n\
+             s=\"$(dirname \"$0\")/swapped\"\n\
+             case $d in */config/resources/*/ignition) [ -e \"$s\" ] || {{\n\
+               c=${{d%/ignition}}; : > \"$s\"; \"$(real mv)\" \"$c\" \"$c.moved\" && \"$(real ln)\" -s \"{other_coll}\" \"$c\"; }} ;; esac"
+        ),
+    );
+    let c = sh_ctx_with(&shims, false);
+    c.seed(FILE_B, b"old b");
+    let batch = c.batch(RUN, &[(ACL_NEW, b"{}")], &[], None);
+    let prepared = c
+        .host
+        .prepare(&batch.spec, &batch.tree)
+        .await
+        .expect("prepare");
+    let _ = c.host.commit(&prepared).await;
+    assert!(shims.path().join("swapped").exists(), "the swap happened");
+
+    let (_, set) = acl_calls(&shims);
+    assert!(
+        !set.iter().any(|l| l.contains(&out)),
+        "no entry outside the collection: {set:?}"
+    );
+    assert!(
+        std::fs::read_dir(other.join("ignition/tag-group"))
+            .expect("outside tag-group")
+            .next()
+            .is_none(),
+        "nothing was made in the outside collection"
+    );
+}
+
 /// D-G1: a directory that is made but cannot take the entry is removed again,
 /// so a later run never finds it in place without the entry.
 #[cfg(unix)]
