@@ -33,9 +33,10 @@
 # after its mode and before the move, so it is never in place without it, and
 # each directory made there gets u:<uid>:rwx and the default d:u:<uid>:rwx.
 # A directory is made and given its entry from inside its parent, entered from
-# the collection and proven by `pwd -P` to sit where its path says (made_dir),
-# so a symlink swapped in on the path cannot carry the entry outside the
-# collection; setfacl is physical (-P), so the new directory's own name, if
+# the collection and proven by `pwd -P` to sit at the physical path
+# config/resources had when the gateway account was read (made_dir), so a
+# symlink swapped in on the path, the collection included, cannot carry the
+# entry outside the collection; setfacl is physical (-P), so the new directory's own name, if
 # swapped for a symlink, is skipped, never followed; and a directory that
 # cannot take its entry is removed again. Before anything is written, probe, commit, mirror and a
 # restore that puts a file back prove the step on a probe file and a probe
@@ -310,8 +311,10 @@ has_entries() {
 # gateway_account: GU becomes the owner uid of config/resources, which this
 # script never creates (a collection it made is its own, so the collection
 # cannot say who the gateway is), and ACL becomes 1 when that account is
-# neither root nor this one. An owner that cannot be read leaves ACL 0, as the
-# .git restore does.
+# neither root nor this one. RESP becomes the physical path of config/resources
+# at that moment, the anchor every made_dir is held to (empty when it cannot
+# be read, and then no directory is made). An owner that cannot be read leaves
+# ACL 0, as the .git restore does.
 gateway_account() {
   GU='' ACL=0
   if real_dir "${CO%/*}"; then
@@ -331,6 +334,7 @@ gateway_account() {
   _me=$(id -u 2>/dev/null) || _me=''
   if [ "$GU" != 0 ] && [ "$GU" != "$_me" ]; then
     ACL=1
+    RESP=$(cd -P -- "${CO%/*}" 2>/dev/null && pwd -P) || RESP=''
   fi
   return 0
 }
@@ -437,28 +441,26 @@ acl_file() {
 
 # anchored_cd DIR: enter DIR, which is config/resources, a collection (CO or
 # CR) or a directory below one, proving it is in place: the anchor
-# (config/resources or the collection) is entered physically and must end in
-# config/resources[/<name>], then DIR is entered from it and `pwd -P` must be
-# the anchor's physical path followed by the rest of DIR. That holds only
-# when the directory entered sits at that path, whatever was followed on the
-# way. Run in a subshell; 1 when DIR is not in place.
+# (config/resources or the collection) is entered physically and `pwd -P`
+# must be RESP, or RESP/<mode> or RESP/core, then DIR is entered from it and
+# `pwd -P` must be that path followed by the rest of DIR. That holds only when
+# the directory entered sits at that path, whatever was followed on the way,
+# so a collection or a folder swapped for a symlink since the gateway account
+# was read is refused. Run in a subshell; 1 when DIR is not in place.
 anchored_cd() {
+  [ -n "$RESP" ] || return 1
   case $1 in
-    "${CO%/*}") _ab=$1 ;;
-    "$CO" | "$CO"/*) _ab=$CO ;;
-    "$CR" | "$CR"/*) _ab=$CR ;;
+    "${CO%/*}") _ab=$1 _want=$RESP ;;
+    "$CO" | "$CO"/*) _ab=$CO _want=$RESP/${CO##*/} ;;
+    "$CR" | "$CR"/*) _ab=$CR _want=$RESP/core ;;
     *) return 1 ;;
   esac
   cd -P -- "$_ab" 2>/dev/null || return 1
-  _w=$(pwd -P) || return 1
-  case $_w in
-    */config/"${_ab##*/config/}") ;;
-    *) return 1 ;;
-  esac
+  [ "$(pwd -P)" = "$_want" ] || return 1
   _rest=${1#"$_ab"}
   if [ -n "$_rest" ]; then
     cd -P -- ".$_rest" 2>/dev/null || return 1
-    [ "$(pwd -P)" = "$_w$_rest" ] || return 1
+    [ "$(pwd -P)" = "$_want$_rest" ] || return 1
   fi
   return 0
 }
@@ -815,7 +817,7 @@ KIND=''
 LIVE=''
 DEPTH=1
 SRCDIR=''
-GU='' ACL=0 ACLERR='' AENTRY=''
+GU='' ACL=0 ACLERR='' AENTRY='' RESP=''
 
 
 fail_json() {
