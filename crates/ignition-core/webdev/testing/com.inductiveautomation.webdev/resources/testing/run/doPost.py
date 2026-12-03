@@ -1,14 +1,20 @@
 def doPost(request, session):
 	"""Run tests and return JSON results.
 
-	POST body (JSON, optional):
-		{}                              - run everything
-		{"discover": true}             - list discovered test modules
+	POST body (JSON, optional; every key is passed to testing.runner):
+		{}                              - run this project's tests
+		{"discover": true}             - list modules; NEVER runs tests
+		{"project": "..."}             - project (default: this route's)
+		{"include_inherited": true}    - add the parent chain's tests
 		{"module": "..."}              - run one module
+		{"test": "..."}                - one test in `module`
 		{"package": "..."}             - run one package prefix
+		{"mode": "all"|"unit"}         - unit skips e2e / integration
+		{"exclude": ["prefix", ...]}   - leave modules out
 		{"format": "json"|"junit"|"text"}
 
 	Returns:
+		400 on an invalid key combination
 		200 if all tests pass
 		207 if there are failures or errors
 		500 on runner error
@@ -123,88 +129,87 @@ def doPost(request, session):
 			return str(val[0]) if val else None
 		return s
 
+	def parse_request(params, body):
+		# Query-string params first, then a JSON body on top. Returns
+		# (discover, format, run kwargs).
+		opts = {}
+		discover = False
+		fmt = "json"
+		if params:
+			discover = get_param(params, "discover") in ("true", "1")
+			for key in ("project", "package", "module", "test", "mode"):
+				value = get_param(params, key)
+				if value:
+					opts[key] = value
+			if get_param(params, "include_inherited") in ("true", "1"):
+				opts["include_inherited"] = True
+			fmt = get_param(params, "format") or fmt
+		if body is not None:
+			try:
+				if hasattr(body, "read"):
+					body = body.read()
+				if isinstance(body, (str, unicode)):
+					body = json.loads(body)
+			except Exception:
+				body = None  # Not JSON: query-string params stand
+		if isinstance(body, dict):
+			discover = bool(body.get("discover", discover))
+			fmt = body.get("format", fmt)
+			for key in ("project", "package", "module", "test", "mode"):
+				if body.get(key):
+					opts[key] = body[key]
+			if body.get("include_inherited"):
+				opts["include_inherited"] = True
+			if body.get("exclude"):
+				opts["exclude"] = list(body["exclude"])
+		opts.setdefault("project", PROJECT_NAME)
+		return discover, fmt, opts
+
+	def set_status(status):
+		try:
+			request['servletResponse'].setStatus(status)
+		except Exception:
+			pass
+
 	seed_testing()
 	import testing.runner
 	import testing.reporter
 
-	module = None
-	package = ""
-	fmt = "json"
-	discover = False
+	discover, fmt, opts = parse_request(
+		request.get("params", {}), request.get("data", None))
 
-	params = request.get("params", {})
-	if params:
-		discover = get_param(params, "discover") in ("true", "1", True)
-		module = get_param(params, "module")
-		package = get_param(params, "package") or ""
-		fmt = get_param(params, "format") or "json"
-
-	body = request.get("data", None)
-	if body is not None:
-		try:
-			if hasattr(body, "read"):
-				body = body.read()
-			if isinstance(body, (str, unicode)):
-				body = json.loads(body)
-			body_data = body
-			if isinstance(body_data, dict):
-				discover = body_data.get("discover", discover)
-				module = body_data.get("module", module)
-				package = body_data.get("package", package)
-				fmt = body_data.get("format", fmt)
-		except Exception:
-			pass  # Fall through to query string params if body is not valid JSON
-
+	# discover wins over every other key and never executes a test.
 	if discover:
-		modules = testing.runner.discover(PROJECT_NAME, True)
+		modules = testing.runner.discover(
+			opts["project"], opts.get("include_inherited", False))
 		return {"json": {
 			"discovered_modules": modules,
 			"count": len(modules),
+			"framework_version": testing.runner.FRAMEWORK_VERSION,
 		}}
 
 	try:
-		if module:
-			results = testing.runner.run_module(module)
-			# Wrap single module in the run_all structure
-			results = {
-				"passed": results["passed"],
-				"failed": results["failed"],
-				"skipped": results["skipped"],
-				"errors": results["errors"],
-				"total": results["passed"] + results["failed"] + results["skipped"] + results["errors"],
-				"duration_ms": results["duration_ms"],
-				"modules": [results],
-			}
-		else:
-			results = testing.runner.run_all(base_package=package)
-
-		if fmt == "junit":
-			xml = testing.reporter.to_junit_xml(results)
-			return {
-				"html": xml,
-				"content-type": "application/xml",
-			}
-		elif fmt == "text":
-			text = testing.reporter.to_console(results)
-			return {
-				"html": "<pre>%s</pre>" % text,
-				"content-type": "text/plain",
-			}
-
-		# Default JSON
-		status = 200 if results["failed"] == 0 and results["errors"] == 0 else 207
-		request['servletResponse'].setStatus(status)
-		return {"json": results}
-
+		results = testing.runner.run(**opts)
+	except ValueError as e:
+		set_status(400)
+		return {"json": {"error": str(e)}}
 	except Exception as e:
-		# Review round: an exception BEFORE the normal status update
-		# must not ride the default 200 (status-based clients would
-		# read a runner blowup as success).
-		try:
-			request['servletResponse'].setStatus(500)
-		except Exception:
-			pass
+		set_status(500)
 		return {"json": {
 			"error": str(e),
 			"traceback": traceback.format_exc(),
 		}}
+
+	if fmt == "junit":
+		return {
+			"html": testing.reporter.to_junit_xml(results),
+			"content-type": "application/xml",
+		}
+	elif fmt == "text":
+		return {
+			"html": "<pre>%s</pre>" % testing.reporter.to_console(results),
+			"content-type": "text/plain",
+		}
+
+	set_status(200 if results["failed"] == 0 and results["errors"] == 0 else 207)
+	return {"json": results}
