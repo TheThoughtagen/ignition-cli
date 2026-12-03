@@ -67,10 +67,14 @@ def run(project, include_inherited=False, package=None, module=None,
 
 	chain = _project_chain(project, include_inherited)
 
+	modules = discover(project, include_inherited)
 	if module:
+		# Only a discovered test module may run: anything else would
+		# import (execute) an arbitrary project module.
+		if module not in modules:
+			raise ValueError("not a test module in scope: %s" % module)
 		modules = [module]
 	else:
-		modules = discover(project, include_inherited)
 		if package:
 			modules = [m for m in modules if m.startswith(package)]
 	if mode == "unit":
@@ -305,8 +309,18 @@ def _projects_roots():
 	return roots
 
 
+def _check_project_name(project):
+	"""A project is named by its folder: letters, digits, `_` and `-`
+	only. Anything else (`..`, separators) could leave the projects
+	root, so it is refused rather than resolved."""
+	import re
+	if not project or not re.match(r"^[A-Za-z0-9_-]+$", project):
+		raise ValueError("invalid project name: %r" % (project,))
+
+
 def _project_dir(project):
 	"""The on-disk folder of a project (by folder name), or None."""
+	_check_project_name(project)
 	for root in _projects_roots():
 		candidate = File(root, project)
 		if candidate.isDirectory():
@@ -343,6 +357,7 @@ def _project_chain(project, include_inherited=False):
 	"""
 	if not project:
 		raise ValueError("project is required")
+	_check_project_name(project)
 	chain = [project]
 	if not include_inherited:
 		return chain
@@ -352,6 +367,10 @@ def _project_chain(project, include_inherited=False):
 		if project_dir is None:
 			break
 		parent = _project_parent(project_dir)
+		try:
+			_check_project_name(parent)
+		except ValueError:
+			break  # a malformed parent ends the chain
 		if not parent or parent in chain or _project_dir(parent) is None:
 			break
 		chain.append(parent)

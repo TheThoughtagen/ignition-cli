@@ -51,3 +51,12 @@ def test_shadowed_module_resolves_to_child():
 		testing.runner._project_chain("Child", True))
 	assert "/Child/" in bases[0].replace("\\", "/")
 	assert "/Parent/" in bases[1].replace("\\", "/")
+
+
+def test_traversal_project_name_refused():
+	for name in ("../Child", "Child/../Other", "..", "a\\b"):
+		try:
+			_discover(name)
+		except ValueError:
+			continue
+		raise AssertionError("expected ValueError for %r" % name)

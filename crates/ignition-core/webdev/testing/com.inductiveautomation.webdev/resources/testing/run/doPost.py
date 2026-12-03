@@ -4,7 +4,6 @@ def doPost(request, session):
 	POST body (JSON, optional; every key is passed to testing.runner):
 		{}                              - run this project's tests
 		{"discover": true}             - list modules; NEVER runs tests
-		{"project": "..."}             - project (default: this route's)
 		{"include_inherited": true}    - add the parent chain's tests
 		{"module": "..."}              - run one module
 		{"test": "..."}                - one test in `module`
@@ -137,7 +136,7 @@ def doPost(request, session):
 		fmt = "json"
 		if params:
 			discover = get_param(params, "discover") in ("true", "1")
-			for key in ("project", "package", "module", "test", "mode"):
+			for key in ("package", "module", "test", "mode"):
 				value = get_param(params, key)
 				if value:
 					opts[key] = value
@@ -155,14 +154,17 @@ def doPost(request, session):
 		if isinstance(body, dict):
 			discover = bool(body.get("discover", discover))
 			fmt = body.get("format", fmt)
-			for key in ("project", "package", "module", "test", "mode"):
+			for key in ("package", "module", "test", "mode"):
 				if body.get(key):
 					opts[key] = body[key]
 			if body.get("include_inherited"):
 				opts["include_inherited"] = True
 			if body.get("exclude"):
 				opts["exclude"] = list(body["exclude"])
-		opts.setdefault("project", PROJECT_NAME)
+		# Pinned: the route runs ITS OWN project's tests. A caller
+		# cannot point it at another project (or outside the projects
+		# root) through the body.
+		opts["project"] = PROJECT_NAME
 		return discover, fmt, opts
 
 	def set_status(status):

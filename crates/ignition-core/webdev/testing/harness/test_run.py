@@ -133,3 +133,8 @@ def test_import_error_then_fixed():
 		assert "scratch.__tests__" not in sys.modules
 	finally:
 		shutil.rmtree(scratch, ignore_errors=True)
+
+
+def test_module_must_be_a_discovered_test_module():
+	assert _raises_value_error(module="testing.runner")
+	assert _raises_value_error(module="other.__tests__")

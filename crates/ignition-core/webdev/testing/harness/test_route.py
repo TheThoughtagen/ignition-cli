@@ -18,9 +18,12 @@ class _Response(object):
 		self.status = status
 
 
-def _post(body):
+def _post(body, project="Suite"):
+	"""POST to the route as deployed into `project` (the deploy-time
+	marker substitution ign performs)."""
 	namespace = {"system": sys.modules["system"]}
-	exec compile(open(ROUTE).read(), ROUTE, "exec") in namespace
+	source = open(ROUTE).read().replace("__IGN_CLI_PROJECT__", project)
+	exec compile(source, ROUTE, "exec") in namespace
 	response = _Response()
 	answer = namespace["doPost"]({"data": body, "params": {}, "servletResponse": response}, None)
 	return response.status, answer
@@ -35,7 +38,7 @@ def _recorder():
 
 def test_discover_never_runs():
 	recorder = _recorder()
-	status, answer = _post({"discover": True, "module": MIXED, "project": "Suite"})
+	status, answer = _post({"discover": True, "module": MIXED})
 	assert status == 200
 	assert answer["json"]["discovered_modules"] == [
 		"suite.badsetup.__tests__", "suite.flow_e2e.__tests__", MIXED]
@@ -45,30 +48,36 @@ def test_discover_never_runs():
 
 
 def test_discover_include_inherited():
-	status, answer = _post({"discover": True, "project": "Child", "include_inherited": True})
+	status, answer = _post({"discover": True, "include_inherited": True}, project="Child")
 	assert answer["json"]["discovered_modules"] == [
 		"child.__tests__", "pkg.__tests__", "shared.__tests__"]
 
 
 def test_test_without_module_is_400():
-	status, answer = _post({"project": "Suite", "test": "test_pass"})
+	status, answer = _post({"test": "test_pass"})
 	assert status == 400
 	assert answer["json"]["error"] == "test requires module"
 
 
 def test_red_module_run_is_207():
-	status, answer = _post({"project": "Suite", "module": MIXED})
+	status, answer = _post({"module": MIXED})
 	assert status == 207
 	assert answer["json"]["framework_version"] == "2.0.0"
 	assert answer["json"]["modules"][0]["module"] == MIXED
 
 
 def test_green_single_test_is_200():
-	status, answer = _post({"project": "Suite", "module": MIXED, "test": "test_pass"})
+	status, answer = _post({"module": MIXED, "test": "test_pass"})
 	assert status == 200
 	assert answer["json"]["passed"] == 1
 
 
 def test_mode_and_exclude_ride_through():
-	status, answer = _post({"project": "Suite", "mode": "unit", "exclude": ["suite.mixed"]})
+	status, answer = _post({"mode": "unit", "exclude": ["suite.mixed"]})
 	assert [m["module"] for m in answer["json"]["modules"]] == ["suite.badsetup.__tests__"]
+
+
+def test_body_cannot_pick_another_project():
+	status, answer = _post({"discover": True, "project": "Other"})
+	assert answer["json"]["discovered_modules"] == [
+		"suite.badsetup.__tests__", "suite.flow_e2e.__tests__", MIXED]
