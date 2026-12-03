@@ -630,3 +630,45 @@ async fn test_without_module_refuses_before_any_request() {
         "the refusal performs ZERO HTTP requests"
     );
 }
+
+/// The route's 400 (an invalid selection, e.g. a module that is not a
+/// discovered test module) surfaces as `invalid_input` carrying the
+/// route's own message — exit 2, and NO warmup re-run.
+#[tokio::test]
+async fn route_400_is_invalid_input_with_the_route_message_and_no_retry() {
+    let server = wiremock::MockServer::start().await;
+    mount_probe(&server).await;
+    let run = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path(ROUTE_PATH))
+        .and(wiremock::matchers::body_json(
+            serde_json::json!({"module": "nope.__tests__", "format": "json"}),
+        ))
+        .respond_with(wiremock::ResponseTemplate::new(400).set_body_json(
+            serde_json::json!({"error": "not a test module in scope: nope.__tests__"}),
+        ))
+        .mount_as_scoped(&server)
+        .await;
+    let api = ReqwestGatewayApi::for_tests(&server.uri(), None);
+    let err = testing_run(
+        &api,
+        "ign-cli",
+        &TestingRunOptions {
+            module: Some("nope.__tests__".into()),
+            ..TestingRunOptions::default()
+        },
+    )
+    .await
+    .expect_err("a 400 refuses");
+    assert_eq!(err.code(), "invalid_input");
+    assert_eq!(err.exit_code(), 2);
+    assert!(
+        err.to_string()
+            .contains("not a test module in scope: nope.__tests__"),
+        "{err}"
+    );
+    assert_eq!(
+        run.received_requests().await.len(),
+        1,
+        "a 400 is never retried"
+    );
+}

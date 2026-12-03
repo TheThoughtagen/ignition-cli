@@ -138,3 +138,15 @@ def test_import_error_then_fixed():
 def test_module_must_be_a_discovered_test_module():
 	assert _raises_value_error(module="testing.runner")
 	assert _raises_value_error(module="other.__tests__")
+
+
+def test_package_matching_nothing_is_refused():
+	assert _raises_value_error(package="suite.nothing_here")
+
+
+def test_module_removed_by_unit_mode_is_refused():
+	assert _raises_value_error(module="suite.flow_e2e.__tests__", mode="unit")
+
+
+def test_module_removed_by_exclude_is_refused():
+	assert _raises_value_error(module=MIXED, exclude=["suite.mixed"])

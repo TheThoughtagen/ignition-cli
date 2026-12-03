@@ -58,6 +58,15 @@ def run(project, include_inherited=False, package=None, module=None,
 	Raises:
 		ValueError: on an invalid combination of arguments.
 	"""
+	for name, value in (("package", package), ("module", module), ("test", test)):
+		if value is not None and not isinstance(value, basestring):
+			raise ValueError("%s must be a string" % name)
+	if isinstance(exclude, basestring):
+		exclude = [exclude]
+	if exclude is not None and not (
+			isinstance(exclude, (list, tuple))
+			and all(isinstance(p, basestring) for p in exclude)):
+		raise ValueError("exclude must be a string or a list of strings")
 	if module and package:
 		raise ValueError("module and package are mutually exclusive")
 	if test and not module:
@@ -81,6 +90,12 @@ def run(project, include_inherited=False, package=None, module=None,
 		modules = [m for m in modules if not _is_e2e_module(m)]
 	for prefix in (exclude or []):
 		modules = [m for m in modules if not m.startswith(prefix)]
+	if (module or package) and not modules:
+		# An explicit selection that ends up empty is a mistake, never
+		# a green run of zero tests.
+		raise ValueError(
+			"no test modules left for %s after mode/exclude filtering"
+			% (module or "package " + package))
 
 	all_results = []
 	t0 = time.time()

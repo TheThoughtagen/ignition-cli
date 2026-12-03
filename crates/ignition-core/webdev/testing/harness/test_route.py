@@ -81,3 +81,16 @@ def test_body_cannot_pick_another_project():
 	status, answer = _post({"discover": True, "project": "Other"})
 	assert answer["json"]["discovered_modules"] == [
 		"suite.badsetup.__tests__", "suite.flow_e2e.__tests__", MIXED]
+
+
+def test_string_exclude_is_one_prefix_not_characters():
+	status, answer = _post({"exclude": "suite.mixed"})
+	modules = [m["module"] for m in answer["json"]["modules"]]
+	assert MIXED not in modules
+	assert "suite.badsetup.__tests__" in modules
+
+
+def test_non_string_selector_is_400():
+	for body in ({"package": 5}, {"module": ["a"]}, {"test": {"x": 1}}, {"exclude": 7}):
+		status, answer = _post(body)
+		assert status == 400, (body, status, answer)

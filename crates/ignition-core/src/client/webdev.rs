@@ -121,9 +121,24 @@ pub async fn testing_run(
     project: &str,
     body: &serde_json::Value,
 ) -> Result<serde_json::Value, CoreError> {
-    let response = api
-        .post_json(&testing_route_url(project, "run"), body)
-        .await?;
+    let (url, response) = api.testing_post_raw(project, "run", body).await?;
+    // 400 is the route's own refusal of the selection (an invalid key
+    // combination, a module that is not a discovered test module):
+    // the route's message IS the user's answer, and it is never a
+    // warmup case — surface it as invalid_input before classify.
+    if response.status().as_u16() == 400 {
+        let text = response.text().await.unwrap_or_default();
+        let reason = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|body| {
+                body.get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or(text);
+        return Err(CoreError::InvalidInput { reason });
+    }
+    let response = super::classify::classify(response, &url, false).await?;
     response.json::<serde_json::Value>().await.map_err(|err| {
         CoreError::Internal(format!(
             "testing run response did not match the expected shape: {err}"

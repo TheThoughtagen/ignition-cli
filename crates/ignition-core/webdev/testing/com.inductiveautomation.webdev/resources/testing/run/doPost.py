@@ -160,7 +160,7 @@ def doPost(request, session):
 			if body.get("include_inherited"):
 				opts["include_inherited"] = True
 			if body.get("exclude"):
-				opts["exclude"] = list(body["exclude"])
+				opts["exclude"] = body["exclude"]  # runner type-checks
 		# Pinned: the route runs ITS OWN project's tests. A caller
 		# cannot point it at another project (or outside the projects
 		# root) through the body.
