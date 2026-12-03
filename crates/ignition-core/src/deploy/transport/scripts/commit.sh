@@ -24,15 +24,20 @@
 # ASCII JSON whose per-entry results are indices into the work list (a removed
 # directory is [delete index, levels]). POSIX sh only.
 #
-# The gateway account (D-G1). The owner uid of COLLECTION (of
-# config/resources while the collection does not exist yet) is the account the
-# gateway runs as. When that account is neither root nor the account this
-# script runs as (`id -u`), it is given an explicit named ACL entry: each file
-# put in a collection or in core gets u:<uid>:rw, set on the staged or restore
-# copy after its mode and before the move, so it is never in place without it,
-# and each directory made there gets u:<uid>:rwx and the default
-# d:u:<uid>:rwx. setfacl is physical (-P), so a symlink argument is skipped,
-# never followed. Before anything is written, probe, commit, mirror and a
+# The gateway account (D-G1). The owner uid of config/resources, which this
+# script never creates, is the account the gateway runs as; the mode
+# collection is not asked, because a collection this script made belongs to
+# this account. When that account is neither root nor the account this script
+# runs as (`id -u`), it is given an explicit named ACL entry: each file put in
+# a collection or in core gets u:<uid>:rw, set on the staged or restore copy
+# after its mode and before the move, so it is never in place without it, and
+# each directory made there gets u:<uid>:rwx and the default d:u:<uid>:rwx.
+# A directory is made and given its entry from inside its parent, entered from
+# the collection and proven by `pwd -P` to sit where its path says (made_dir),
+# so a symlink swapped in on the path cannot carry the entry outside the
+# collection; setfacl is physical (-P), so the new directory's own name, if
+# swapped for a symlink, is skipped, never followed; and a directory that
+# cannot take its entry is removed again. Before anything is written, probe, commit, mirror and a
 # restore that puts a file back prove the step on a probe file and a probe
 # directory in a private stage of their own directory, never in a collection:
 # setfacl and getfacl exist, and getfacl reads the entry back with effective
@@ -44,8 +49,8 @@
 # Residual, recorded in the plan as FA-23-05: a shell cannot open a path
 # relative to a descriptor, so each check below walks the path with `[ -L ]`
 # and acts on it a moment later; a writer with access to the collection can
-# race that gap, and a directory is given its ACL entry by path a moment
-# after it is made, in the same way. File modes (0644, directories 0755) and
+# race that gap (the ACL entry on a new directory is the exception: it is set
+# from inside a parent proven to be in place, see made_dir). File modes (0644, directories 0755) and
 # `mv` across file systems are proven only against a local Linux-style shell;
 # across file systems `mv` copies the file, and the entry with it only as far
 # as `mv` copies ACLs.
@@ -302,23 +307,21 @@ has_entries() {
 
 # ---- the gateway account (D-G1) -----------------------------------------------
 
-# gateway_account: GU becomes the owner uid of the mode collection, or of
-# config/resources while the collection does not exist, and ACL becomes 1 when
-# that account is neither root nor this one. An owner that cannot be read
-# leaves ACL 0, as the .git restore does.
+# gateway_account: GU becomes the owner uid of config/resources, which this
+# script never creates (a collection it made is its own, so the collection
+# cannot say who the gateway is), and ACL becomes 1 when that account is
+# neither root nor this one. An owner that cannot be read leaves ACL 0, as the
+# .git restore does.
 gateway_account() {
   GU='' ACL=0
-  for _g in "$CO" "${CO%/*}"; do
-    if real_dir "$_g"; then
-      _ls=$(ls -ldn -- "$_g" 2>/dev/null) || _ls=''
-      set -f
-      # shellcheck disable=SC2086
-      set -- $_ls
-      set +f
-      GU=${3:-}
-      break
-    fi
-  done
+  if real_dir "${CO%/*}"; then
+    _ls=$(ls -ldn -- "${CO%/*}" 2>/dev/null) || _ls=''
+    set -f
+    # shellcheck disable=SC2086
+    set -- $_ls
+    set +f
+    GU=${3:-}
+  fi
   case $GU in
     '' | *[!0-9]*)
       GU=''
@@ -432,11 +435,49 @@ acl_file() {
   setfacl -P -m "u:$GU:rw" "$1" 2>/dev/null
 }
 
-# acl_dir DIR: the gateway account's entry, access and default, on a
-# directory this script just made. Nothing when ACL is 0.
-acl_dir() {
-  [ "$ACL" -eq 1 ] || return 0
-  setfacl -P -m "u:$GU:rwx,d:u:$GU:rwx" "$1" 2>/dev/null
+# anchored_cd DIR: enter DIR, which is config/resources, a collection (CO or
+# CR) or a directory below one, proving it is in place: the anchor
+# (config/resources or the collection) is entered physically and must end in
+# config/resources[/<name>], then DIR is entered from it and `pwd -P` must be
+# the anchor's physical path followed by the rest of DIR. That holds only
+# when the directory entered sits at that path, whatever was followed on the
+# way. Run in a subshell; 1 when DIR is not in place.
+anchored_cd() {
+  case $1 in
+    "${CO%/*}") _ab=$1 ;;
+    "$CO" | "$CO"/*) _ab=$CO ;;
+    "$CR" | "$CR"/*) _ab=$CR ;;
+    *) return 1 ;;
+  esac
+  cd -P -- "$_ab" 2>/dev/null || return 1
+  _w=$(pwd -P) || return 1
+  case $_w in
+    */config/"${_ab##*/config/}") ;;
+    *) return 1 ;;
+  esac
+  _rest=${1#"$_ab"}
+  if [ -n "$_rest" ]; then
+    cd -P -- ".$_rest" 2>/dev/null || return 1
+    [ "$(pwd -P)" = "$_w$_rest" ] || return 1
+  fi
+  return 0
+}
+
+# made_dir DIR: make DIR (its parent exists) and give the gateway account its
+# entry, access and default (D-G1). Both are done from inside the parent,
+# entered by anchored_cd, on ./<name>, so a path swapped after the parent is
+# proven reaches neither; a directory that cannot take the entry is removed
+# again, so no later run finds it in place without it. 1 when it cannot be
+# made, 2 when it cannot take the entry. Only for ACL 1.
+made_dir() {
+  (
+    anchored_cd "${1%/*}" || exit 1
+    mkdir -- "./${1##*/}" || exit 1
+    if ! setfacl -P -m "u:$GU:rwx,d:u:$GU:rwx" "./${1##*/}" 2>/dev/null; then
+      rmdir -- "./${1##*/}" 2>/dev/null || :
+      exit 2
+    fi
+  )
 }
 
 # ---- the work list --------------------------------------------------------------
@@ -895,8 +936,11 @@ make_parents() {
     if [ -e "$_cur" ]; then
       return 1
     fi
-    mkdir -- "$_cur" || return 1
-    acl_dir "$_cur" || return 2
+    if [ "$ACL" -eq 1 ]; then
+      made_dir "$_cur" || return $?
+    else
+      mkdir -- "$_cur" || return 1
+    fi
   done
   return 0
 }
@@ -914,8 +958,11 @@ ensure_collection() {
   if [ ! -d "$_res" ] || [ -L "$_res" ]; then
     return 1
   fi
-  mkdir -- "$CO" || return 1
-  acl_dir "$CO"
+  if [ "$ACL" -eq 1 ]; then
+    made_dir "$CO" || return 1
+    return 0
+  fi
+  mkdir -- "$CO"
 }
 
 # over_budget WHAT: the commit's time budget is spent. Sets FAIL (naming WHAT,

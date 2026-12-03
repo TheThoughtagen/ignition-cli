@@ -4317,12 +4317,15 @@ list right on `data`, `deploy plan` stops with `transport_failed`
 every ancestor to refuse a symlink on the path.
 
 When the gateway runs as an account that is neither root nor the deploy account
-(the owner of the mode collection, or of `config/resources` before the
-collection exists; for example ssh lands as root and the gateway runs as
-`ignition`), `commit.sh` gives that account a named ACL entry on what it writes
-(D-G1): `u:<gateway-account>:rw` on each file it puts in a collection, set
-before the file is moved into place, and `u:<gateway-account>:rwx` with its
-default form on each directory it makes. Without it the gateway could read a
+(the owner of `config/resources`, which ign never creates; for example ssh lands
+as root and the gateway runs as `ignition`), `commit.sh` gives that account a
+named ACL entry on what it writes (D-G1): `u:<gateway-account>:rw` on each file
+it puts in a collection, set before the file is moved into place, and
+`u:<gateway-account>:rwx` with its default form on each directory it makes. A
+directory is made and given its entry from inside its parent, after `pwd -P`
+proves the parent sits where its path says, so a symlink swapped in on the path
+cannot carry the entry outside the collection, and a directory that cannot take
+the entry is removed again. Without it the gateway could read a
 file ign wrote but not save it again. That needs `setfacl` and `getfacl` on the
 host (the `acl` package): the `write_host` probe reports `gateway_acl_tools`
 when they are missing, or `gateway_acl_write` when an entry would not read back
