@@ -194,3 +194,24 @@ fn tui_under_a_pipe_refuses_with_the_interactive_terminal_hint() {
 "#]],
     );
 }
+
+#[test]
+fn testing_run_help_lists_selection_flags() {
+    ign()
+        .args(["testing", "run", "--help"])
+        .assert()
+        .success()
+        .stdout(contains("--test"))
+        .stdout(contains("--mode"))
+        .stdout(contains("--exclude"))
+        .stdout(contains("--include-inherited"));
+}
+
+#[test]
+fn testing_run_test_requires_module_at_parse_time() {
+    ign()
+        .args(["testing", "run", "--project", "p", "--test", "test_x"])
+        .assert()
+        .code(2)
+        .stderr(contains("--module"));
+}

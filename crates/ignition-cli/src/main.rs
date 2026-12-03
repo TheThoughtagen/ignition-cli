@@ -3145,12 +3145,20 @@ async fn dispatch(cli: Cli, mode: RenderMode) -> (Option<String>, Result<ActionO
                 module,
                 package,
                 format,
+                test,
+                mode,
+                exclude,
+                include_inherited,
             } => {
                 let opts = actions::testing::TestingRunOptions {
                     discover,
                     module,
                     package,
                     format: format.into(),
+                    test,
+                    mode: mode.into(),
+                    exclude,
+                    include_inherited,
                 };
                 match Session::resolve(cli.profile.as_deref()) {
                     Ok(session) => {

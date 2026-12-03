@@ -2185,6 +2185,26 @@ impl From<TestingFormatArg> for ignition_core::actions::testing::TestingFormat {
     }
 }
 
+/// `ign testing run --mode` values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum TestingModeArg {
+    /// Every discovered test (default)
+    #[default]
+    All,
+    /// Skip `*_e2e` / `.e2e.` modules and report `test_integration_*`
+    /// functions as skipped
+    Unit,
+}
+
+impl From<TestingModeArg> for ignition_core::actions::testing::TestingMode {
+    fn from(value: TestingModeArg) -> Self {
+        match value {
+            TestingModeArg::All => Self::All,
+            TestingModeArg::Unit => Self::Unit,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum TestingCommand {
     /// Run the gateway-side Jython test suite and return the machine
@@ -2214,6 +2234,20 @@ pub enum TestingCommand {
         /// results always ride under `data.results`
         #[arg(long, value_name = "FORMAT", default_value = "json")]
         format: TestingFormatArg,
+        /// Run ONE test function inside --module
+        #[arg(long, value_name = "NAME", requires = "module")]
+        test: Option<String>,
+        /// Which tests run: `all`, or `unit` (skips e2e modules and
+        /// `test_integration_*` functions)
+        #[arg(long, value_name = "MODE", default_value = "all")]
+        mode: TestingModeArg,
+        /// Leave out modules under this dotted prefix (repeatable)
+        #[arg(long, value_name = "PREFIX")]
+        exclude: Vec<String>,
+        /// Also discover / run the tests of the project's parent chain
+        /// (off by default: only the project's own tests)
+        #[arg(long)]
+        include_inherited: bool,
     },
 }
 
