@@ -3,13 +3,11 @@ Test runner: discovers and executes @test-decorated functions.
 
 Location: testing.runner
 
-Usage from Script Console:
-	print testing.runner.run_all()
-	print testing.runner.run_module("core.mes.changeover.__tests__")
-
-Usage from WebDev:
-	results = testing.runner.run_all()
-	return {'json': results}
+Usage (Script Console, WebDev route, Git module):
+	print testing.runner.discover("MyProject")
+	print testing.runner.run("MyProject")
+	print testing.runner.run("MyProject", module="core.mes.changeover.__tests__")
+	print testing.runner.run("MyProject", mode="unit", include_inherited=True)
 """
 
 import time
@@ -34,29 +32,59 @@ FRAMEWORK_VERSION = "2.0.0"
 # Public API
 # ---------------------------------------------------------------------------
 
-def run_all(base_package=""):
-	"""Discover and run all test modules under the script library.
+MODES = ("all", "unit")
+UNIT_SKIP_MESSAGE = "integration test skipped in unit mode"
+
+
+def run(project, include_inherited=False, package=None, module=None,
+        test=None, mode="all", exclude=None, on_module_done=None):
+	"""Discover and run tests for a project. The single entry point.
 
 	Args:
-		base_package: Dotted package prefix to filter (e.g. "core.mes").
-		              Empty string means run everything.
+		project: Project folder name (required).
+		include_inherited: Also run the project's ancestors' tests.
+		package: Dotted prefix; run only modules under it.
+		module: Run exactly this dotted module (exclusive with package).
+		test: Run one test function in `module` (requires module).
+		mode: "all", or "unit" (skips *_e2e / .e2e. modules and reports
+		      test_integration_* functions as skipped).
+		exclude: Dotted prefixes of modules to leave out.
+		on_module_done: Called with each module's result dict.
 
 	Returns:
-		dict: {passed, failed, skipped, errors, duration_ms, results: [...]}
-	"""
-	modules = discover(PROJECT_NAME, True)
+		dict: {passed, failed, skipped, errors, total, duration_ms,
+		       framework_version, modules: [...]}
 
-	if base_package:
-		modules = [m for m in modules if m.startswith(base_package)]
+	Raises:
+		ValueError: on an invalid combination of arguments.
+	"""
+	if module and package:
+		raise ValueError("module and package are mutually exclusive")
+	if test and not module:
+		raise ValueError("test requires module")
+	if mode not in MODES:
+		raise ValueError("mode must be one of %s" % ", ".join(MODES))
+
+	chain = _project_chain(project, include_inherited)
+
+	if module:
+		modules = [module]
+	else:
+		modules = discover(project, include_inherited)
+		if package:
+			modules = [m for m in modules if m.startswith(package)]
+	if mode == "unit":
+		modules = [m for m in modules if not _is_e2e_module(m)]
+	for prefix in (exclude or []):
+		modules = [m for m in modules if not m.startswith(prefix)]
 
 	all_results = []
 	t0 = time.time()
-
 	for module_path in sorted(modules):
-		module_results = run_module(module_path)
-		all_results.append(module_results)
-
-	elapsed = int((time.time() - t0) * 1000)
+		module_result = _run_module(module_path, chain, test, mode)
+		all_results.append(module_result)
+		if on_module_done is not None:
+			on_module_done(module_result)
 
 	passed = sum(m["passed"] for m in all_results)
 	failed = sum(m["failed"] for m in all_results)
@@ -69,16 +97,28 @@ def run_all(base_package=""):
 		"skipped": skipped,
 		"errors": errors,
 		"total": passed + failed + skipped + errors,
-		"duration_ms": elapsed,
+		"duration_ms": int((time.time() - t0) * 1000),
+		"framework_version": FRAMEWORK_VERSION,
 		"modules": all_results,
 	}
 
 
-def run_module(module_path):
-	"""Import a specific test module and run all @test functions in it.
+def _is_e2e_module(module_path):
+	without_tests = module_path.rsplit(".", 1)[0]
+	return without_tests.endswith("_e2e") or ".e2e." in module_path + "."
+
+
+def _run_module(module_path, chain, test=None, mode="all"):
+	"""Import a test module and run its @test functions (or just `test`).
+
+	The module is evicted from sys.modules afterwards, so the next run
+	executes freshly saved code.
 
 	Args:
 		module_path: Dotted module path (e.g. "core.mes.changeover.__tests__")
+		chain: Project chain the module resolves against.
+		test: Optional single test function name.
+		mode: "all" or "unit".
 
 	Returns:
 		dict: {module, passed, failed, skipped, errors, duration_ms, results: [...]}
@@ -97,7 +137,7 @@ def run_module(module_path):
 
 	# Import the module
 	try:
-		mod = _import_module(module_path)
+		mod = _import_module(module_path, chain)
 	except Exception as e:
 		result["errors"] = 1
 		result["results"].append({
@@ -129,6 +169,21 @@ def run_module(module_path):
 	# Sort tests by name for deterministic ordering
 	test_fns.sort(key=lambda pair: pair[0])
 
+	if test:
+		test_fns = [pair for pair in test_fns if pair[0] == test]
+		if not test_fns:
+			result["errors"] = 1
+			result["results"].append({
+				"name": test,
+				"status": "error",
+				"message": "No @test named %s in %s" % (test, module_path),
+				"traceback": None,
+				"duration_ms": 0,
+			})
+			result["duration_ms"] = int((time.time() - t0) * 1000)
+			_evict(module_path)
+			return result
+
 	# Run setup
 	if setup_fn is not None:
 		try:
@@ -143,11 +198,21 @@ def run_module(module_path):
 				"duration_ms": 0,
 			})
 			result["duration_ms"] = int((time.time() - t0) * 1000)
+			_evict(module_path)
 			return result
 
 	# Run tests
 	for name, func in test_fns:
-		test_result = _run_single_test(name, func)
+		if mode == "unit" and name.startswith("test_integration_"):
+			test_result = {
+				"name": name,
+				"status": "skipped",
+				"message": UNIT_SKIP_MESSAGE,
+				"traceback": None,
+				"duration_ms": 0,
+			}
+		else:
+			test_result = _run_single_test(name, func)
 		result["results"].append(test_result)
 		status = test_result["status"]
 		if status == "passed":
@@ -174,7 +239,14 @@ def run_module(module_path):
 			result["errors"] += 1
 
 	result["duration_ms"] = int((time.time() - t0) * 1000)
+	_evict(module_path)
 	return result
+
+
+def _evict(module_path):
+	"""Drop a test module from sys.modules so the next run re-executes it."""
+	import sys
+	sys.modules.pop(module_path, None)
 
 
 # ---------------------------------------------------------------------------
@@ -368,7 +440,7 @@ def _walk_for_tests(directory, base_dir, modules, seen):
 # Import & Execution
 # ---------------------------------------------------------------------------
 
-def _import_module(module_path):
+def _import_module(module_path, chain):
 	"""Import a dotted module path and return the module object.
 
 	Project-script contexts (Designer, Script Console) import natively.
@@ -398,7 +470,7 @@ def _import_module(module_path):
 		if module_path in sys.modules:
 			return sys.modules[module_path]
 		rel_path = "/".join(parts)
-		for base_dir in _script_bases(_project_chain(PROJECT_NAME, True)):
+		for base_dir in _script_bases(chain):
 			code_file = File(File(base_dir, rel_path), "code.py")
 			if code_file.exists():
 				source = open(code_file.getAbsolutePath()).read()
