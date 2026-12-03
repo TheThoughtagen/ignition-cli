@@ -698,6 +698,13 @@ pub fn routes() -> &'static [CliRoute] {
             path: "testing run",
             mapping: Mapping::Screen(Screen::Dashboard),
         },
+        // `ign testing framework-info`: local, gateway-free release/CI
+        // helper (the testing framework's version + content hash). Same
+        // Dashboard row as `testing run`; not a menu action.
+        CliRoute {
+            path: "testing framework-info",
+            mapping: Mapping::Screen(Screen::Dashboard),
+        },
         // QUICK-tg4: `ign e2e doctor` — the browser-E2E diagnosis. The
         // row lands FRESH in this change. Deliberately NOT a dashboard
         // menu action, for the same reason `testing run` is excluded:

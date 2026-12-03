@@ -2249,6 +2249,10 @@ pub enum TestingCommand {
         #[arg(long)]
         include_inherited: bool,
     },
+    /// Report the bundled testing framework's version and content hash
+    /// (local; no gateway) — the values releases publish and the Git
+    /// module pins
+    FrameworkInfo,
 }
 
 /// `ign lint` args (07-04, INTR-02) — the ignition-lint delegation:

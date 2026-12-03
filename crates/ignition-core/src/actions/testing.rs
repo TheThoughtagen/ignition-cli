@@ -97,6 +97,31 @@ impl TestingFormat {
     }
 }
 
+/// `ign testing framework-info` — the bundled `testing` framework's
+/// identity, the values the release publishes and the Git module pins.
+#[derive(Debug, Serialize)]
+pub struct TestingFrameworkInfo {
+    /// The runner's `FRAMEWORK_VERSION`.
+    pub framework_version: String,
+    /// [`crate::webdev::testing::framework_hash`].
+    pub framework_hash: String,
+    /// The framework files, relative to `resources/` (zip layout).
+    pub files: Vec<String>,
+}
+
+/// The bundled framework's version, hash and file list. Local only.
+pub fn testing_framework_info() -> TestingFrameworkInfo {
+    use crate::webdev::testing::{framework_files, framework_hash, framework_version};
+    TestingFrameworkInfo {
+        framework_version: framework_version().to_string(),
+        framework_hash: framework_hash(),
+        files: framework_files()
+            .into_iter()
+            .map(|(path, _)| path.to_string())
+            .collect(),
+    }
+}
+
 /// Which tests a run includes. `Unit` skips `*_e2e` / `.e2e.`
 /// modules and reports `test_integration_*` functions as skipped
 /// (decided gateway-side by `testing.runner.run`).

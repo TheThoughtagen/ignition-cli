@@ -215,3 +215,27 @@ fn testing_run_test_requires_module_at_parse_time() {
         .code(2)
         .stderr(contains("--module"));
 }
+
+#[test]
+fn testing_framework_info_reports_version_and_hash() {
+    let output = ign()
+        .args(["--json", "testing", "framework-info"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output).expect("framework-info emits JSON");
+    let data = &envelope["data"];
+    assert_eq!(data["framework_version"], "2.0.0", "{envelope}");
+    let hash = data["framework_hash"].as_str().expect("hash is a string");
+    assert_eq!(hash.len(), 64);
+    assert!(
+        data["files"]
+            .as_array()
+            .expect("files list")
+            .iter()
+            .any(|f| f == "testing/runner/code.py")
+    );
+}

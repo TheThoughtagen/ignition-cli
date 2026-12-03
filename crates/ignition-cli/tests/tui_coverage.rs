@@ -337,6 +337,9 @@ fn dashboard_actions_menu_matches_registry() {
     //     one-line result modal would lose exactly what the verb is
     //     for. Wiring it into ACTIONS behind a dedicated results pane
     //     is a clean follow-up.
+    //   - `testing framework-info` — a local, gateway-free release/CI
+    //     helper (framework version + content hash for the Git
+    //     module to pin); nothing for an operator to act on.
     //   - `session login` (QUICK-tg4) — the verb's product IS a live
     //     credential (session cookie value + CSRF token). A TUI modal
     //     has nowhere safe to put one: rendering a secret into a
@@ -365,7 +368,7 @@ fn dashboard_actions_menu_matches_registry() {
         .collect();
     assert_eq!(
         dashboard_rows.len(),
-        41,
+        42,
         "a new Screen(Dashboard) route landed — extend MENU_HOSTED + ACTIONS \
          + the update.rs executor arms in the same change, or justify the \
          exclusion in this test's comment block: {dashboard_rows:#?}"

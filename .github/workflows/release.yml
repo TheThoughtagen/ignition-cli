@@ -225,6 +225,37 @@ jobs:
             ign-*.zip
             ign-*.zip.sha256
 
+  testing-framework:
+    # The `testing` Jython framework on its own (no WebDev routes), for
+    # consumers that vendor it (the Git module pins version + hash).
+    # framework-info is the source of truth for both values.
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Package the framework
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run -q -p ignition-cli -- --json testing framework-info > info.json
+          FW_VERSION=$(jq -r '.data.framework_version' info.json)
+          NAME="ign-testing-framework-$FW_VERSION"
+          jq '.data' info.json > "$NAME.json"
+          (cd crates/ignition-core/webdev/testing/ignition/script-python/resources \
+            && zip -X -r "$GITHUB_WORKSPACE/$NAME.zip" testing)
+          unzip -l "$NAME.zip"
+      - name: Upload to release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.TAG_NAME }}
+          files: |
+            ign-testing-framework-*.zip
+            ign-testing-framework-*.json
+
   attest:
     # Build provenance for the archives this run built. A job of its own so
     # that id-token: write (an OIDC identity that signs as this workflow) is not
