@@ -2496,10 +2496,14 @@ impl ignition_core::deploy::transport::process::ProcessRunner for ShimPath {
 
 /// Shims for a gateway that runs as `uid` (`""` keeps the real owner):
 /// `ls -ldn` answers that uid for any path, and `setfacl` and `getfacl` append
-/// each call to `setfacl.log` and `getfacl.log`. A `setfacl` line ends with
-/// the mode `ls -ld` shows for its last argument at that moment (`absent`
-/// when there is none), so a row sees which copy took the entry and that its
-/// mode was set first. `getfacl` answers what `file` or `dir` holds.
+/// each call to `setfacl.log` and `getfacl.log`. A `setfacl` line names its
+/// target by the physical path it resolves to at that moment (a relative
+/// target, or one reached through a swapped symlink, shows where the entry
+/// really went) and ends with the mode `ls -ld` shows for it (`absent` when
+/// there is none), so a row sees which copy took the entry and that its mode
+/// was set first. While a `setfacl.fail-dirs` file exists in the shim
+/// directory, `setfacl` fails on every directory but the readiness probe's.
+/// `getfacl` answers what `file` or `dir` holds.
 #[cfg(unix)]
 fn acl_shims(uid: &str, file: &str, dir: &str) -> common::posix_exec::Shims {
     let shims = common::posix_exec::Shims::new();
@@ -2508,9 +2512,14 @@ fn acl_shims(uid: &str, file: &str, dir: &str) -> common::posix_exec::Shims {
     }
     shims.add(
         "setfacl",
-        "for a; do p=$a; done\n\
+        "o=''; n=$#; i=0\n\
+         for a; do i=$((i+1)); if [ $i -lt $n ]; then o=\"$o$a \"; else p=$a; fi; done\n\
+         case $p in */*) d=${p%/*} b=${p##*/} ;; *) d=. b=$p ;; esac\n\
+         at=$(cd -P -- \"${d:-/}\" 2>/dev/null && pwd -P)/$b\n\
          m=$(\"$(real ls)\" -ld \"$p\" 2>/dev/null) && m=${m%% *} || m=absent\n\
-         echo \"$* $m\" >> \"$(dirname \"$0\")/setfacl.log\"",
+         echo \"$o$at $m\" >> \"$(dirname \"$0\")/setfacl.log\"\n\
+         if [ -e \"$(dirname \"$0\")/setfacl.fail-dirs\" ] && [ -d \"$p\" ] && \
+         [ \"${at#*/.ign-acl-}\" = \"$at\" ]; then exit 1; fi",
     );
     shims.add(
         "getfacl",
@@ -2555,6 +2564,15 @@ fn link_tools(shims: &common::posix_exec::Shims, tools: &[&str]) {
             std::os::unix::fs::symlink(&target, &at).expect("link");
         }
     }
+}
+
+/// The physical path of `path`, as the `setfacl` shim logs it.
+#[cfg(unix)]
+fn physical(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .expect("canonical path")
+        .display()
+        .to_string()
 }
 
 /// The lines a shim logged, in order (none when it never ran).
@@ -2637,8 +2655,8 @@ async fn sh_gateway_account_gets_an_acl_entry_on_what_the_commit_puts_in_place()
     assert_eq!(c.listing().get(FILE_B), Some(&sha256_hex(b"new b")));
     assert_eq!(c.listing().get(ACL_NEW), Some(&sha256_hex(b"{}")));
 
-    let staging = c.staging_dir(RUN).display().to_string();
-    let coll = c.collection().display().to_string();
+    let staging = physical(&c.staging_dir(RUN));
+    let coll = physical(&c.collection());
     let (probe, set) = acl_calls(&shims);
     // the readiness probe: one file and one directory in the staging directory
     assert_eq!(probe.len(), 2, "{probe:?}");
@@ -2703,9 +2721,12 @@ async fn sh_gateway_account_gets_an_acl_entry_on_what_the_commit_puts_in_place()
     );
 }
 
-/// D-G1: a commit that has to make the mode collection reads the gateway
-/// account from `config/resources` and gives that account the entry on the
-/// collection it makes and on every folder below it.
+/// D-G1: the gateway account is the owner of `config/resources`, which the
+/// script never creates. A commit that has to make the mode collection gives
+/// that account the entry on the collection and on every folder below it, and
+/// so does every later run: the collection the first run made belongs to the
+/// deploy account, and the next commit and its restore still give the
+/// gateway account the entry on each file they put in place.
 #[cfg(unix)]
 #[tokio::test]
 async fn sh_gateway_account_gets_an_acl_entry_on_a_collection_the_commit_makes() {
@@ -2720,7 +2741,7 @@ async fn sh_gateway_account_gets_an_acl_entry_on_a_collection_the_commit_makes()
     assert_eq!(report.phase, JournalPhase::Written, "{report:?}");
     assert_eq!(c.listing().get(FILE_A), Some(&sha256_hex(b"{}")));
 
-    let coll = c.collection().display().to_string();
+    let coll = physical(&c.collection());
     let (probe, set) = acl_calls(&shims);
     assert_eq!(probe.len(), 2, "{probe:?}");
     for rel in [
@@ -2733,6 +2754,123 @@ async fn sh_gateway_account_gets_an_acl_entry_on_a_collection_the_commit_makes()
         assert!(set.iter().any(|l| l.starts_with(&want)), "{want}: {set:?}");
     }
     assert_eq!(set.len(), 5, "four directories and the file: {set:?}");
+
+    // a second run, on the collection the first one made
+    let record = c.record(RUN).expect("record");
+    c.host.finalize(&record).await.expect("finalize");
+    std::fs::remove_file(shims.path().join("setfacl.log")).expect("rm log");
+    let before = c.listing();
+    let batch = c.batch(RUN2, &[(FILE_A, b"{\"a\":1}"), (FILE_B, b"{}")], &[], None);
+    let report = c.apply(&batch).await;
+    assert_eq!(report.phase, JournalPhase::Written, "{report:?}");
+    let staging = physical(&c.staging_dir(RUN2));
+    let (probe, set) = acl_calls(&shims);
+    assert_eq!(probe.len(), 2, "the second run proves the step: {probe:?}");
+    for rel in [FILE_A, FILE_B] {
+        let want = format!("-P -m u:4242:rw {staging}/files/{rel} -rw-r--r--");
+        assert!(set.iter().any(|l| l.starts_with(&want)), "{want}: {set:?}");
+    }
+    assert_eq!(set.len(), 2, "the two files, no new directory: {set:?}");
+
+    // and its restore
+    std::fs::remove_file(shims.path().join("setfacl.log")).expect("rm log");
+    let record = c.record(RUN2).expect("record");
+    let restored = c.host.restore(&record).await.expect("restore");
+    assert!(restored.failure.is_none(), "{restored:?}");
+    assert_eq!(c.listing(), before, "restore returns the pre-run listing");
+    let (probe, set) = acl_calls(&shims);
+    assert_eq!(probe.len(), 2, "the restore proves the step: {probe:?}");
+    assert_eq!(set.len(), 1, "{set:?}");
+    assert!(
+        set[0].starts_with("-P -m u:4242:rw ") && set[0].contains("/restore.ign-tmp -rw-r--r--"),
+        "{set:?}"
+    );
+}
+
+/// D-G1: the entry on a directory the script makes cannot be carried outside
+/// the collection by a symlink swapped in on its path. Here the account that
+/// owns the collection, as soon as `ignition/tag-group` is made, moves
+/// `ignition` aside and puts a symlink to an outside directory, which holds a
+/// real `tag-group`, in its place. The entry lands on the directory the
+/// script made, never outside, and the commit makes nothing below the
+/// symlink.
+#[cfg(unix)]
+#[tokio::test]
+async fn sh_gateway_account_entry_never_follows_a_swapped_symlink() {
+    let shims = acl_shims(GATEWAY_UID, ACL_RW_FILE, ACL_RW_DIR);
+    let outside = tempfile::tempdir().expect("outside");
+    std::fs::create_dir(outside.path().join("tag-group")).expect("outside tag-group");
+    let out = physical(outside.path());
+    // after the first directory made below `ignition`, swap `ignition` once
+    shims.add(
+        "mkdir",
+        &format!(
+            "\"$(real mkdir)\" \"$@\" || exit $?\n\
+             for a; do p=$a; done\n\
+             case $p in */*) d=${{p%/*}} ;; *) d=. ;; esac\n\
+             d=$(cd -P -- \"$d\" && pwd -P)\n\
+             s=\"$(dirname \"$0\")/swapped\"\n\
+             case $d in */config/resources/*/ignition) [ -e \"$s\" ] || {{\n\
+               : > \"$s\"; \"$(real mv)\" \"$d\" \"$d.moved\" && \"$(real ln)\" -s \"{out}\" \"$d\"; }} ;; esac"
+        ),
+    );
+    let c = sh_ctx_with(&shims, false);
+    c.seed(FILE_B, b"old b");
+    let coll = physical(&c.collection());
+    let batch = c.batch(RUN, &[(ACL_NEW, b"{}")], &[], None);
+    let prepared = c
+        .host
+        .prepare(&batch.spec, &batch.tree)
+        .await
+        .expect("prepare");
+    let _ = c.host.commit(&prepared).await;
+    assert!(shims.path().join("swapped").exists(), "the swap happened");
+
+    let (_, set) = acl_calls(&shims);
+    assert!(
+        !set.iter().any(|l| l.contains(&out)),
+        "no entry outside the collection: {set:?}"
+    );
+    let want = format!("-P -m u:4242:rwx,d:u:4242:rwx {coll}/ignition.moved/tag-group d");
+    assert!(
+        set.iter().any(|l| l.starts_with(&want)),
+        "the entry is on the directory the script made: {want}: {set:?}"
+    );
+    assert!(
+        std::fs::read_dir(outside.path().join("tag-group"))
+            .expect("outside tag-group")
+            .next()
+            .is_none(),
+        "nothing was made below the symlink"
+    );
+}
+
+/// D-G1: a directory that is made but cannot take the entry is removed again,
+/// so a later run never finds it in place without the entry.
+#[cfg(unix)]
+#[tokio::test]
+async fn sh_gateway_account_directory_without_its_entry_is_removed() {
+    let shims = acl_shims(GATEWAY_UID, ACL_RW_FILE, ACL_RW_DIR);
+    shims.data("setfacl.fail-dirs", "");
+    let c = sh_ctx_with(&shims, false);
+    c.seed(FILE_B, b"old b");
+    let batch = c.batch(RUN, &[(ACL_NEW, b"{}")], &[], None);
+    let prepared = c
+        .host
+        .prepare(&batch.spec, &batch.tree)
+        .await
+        .expect("prepare");
+    let outcome = c.host.commit(&prepared).await;
+    let shown = format!("{outcome:?}");
+    assert!(
+        shown.contains("cannot give the gateway account access to a new directory"),
+        "{shown}"
+    );
+    assert!(
+        !c.collection().join("ignition/tag-group").exists(),
+        "the directory that took no entry is gone"
+    );
+    assert!(!c.listing().contains_key(ACL_NEW), "nothing was moved");
 }
 
 /// D-G1, fail closed: with no `setfacl` on the host, the preflight probe
