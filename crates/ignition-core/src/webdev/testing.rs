@@ -250,7 +250,7 @@ mod tests {
     /// The version ign reports is the runner's own constant.
     #[test]
     fn framework_version_matches_runner_constant() {
-        assert_eq!(framework_version(), "2.0.0");
+        assert_eq!(framework_version(), "2.0.1");
     }
 
     /// 64 lowercase hex chars, the same on every call.

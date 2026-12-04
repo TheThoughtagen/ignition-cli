@@ -45,7 +45,7 @@ def test_project_required():
 
 def test_framework_version():
 	import testing.runner
-	assert testing.runner.FRAMEWORK_VERSION == "2.0.0"
+	assert testing.runner.FRAMEWORK_VERSION == "2.0.1"
 
 
 def test_shadowed_module_resolves_to_child():
