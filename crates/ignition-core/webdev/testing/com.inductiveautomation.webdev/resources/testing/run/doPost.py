@@ -154,13 +154,15 @@ def doPost(request, session):
 		if isinstance(body, dict):
 			discover = bool(body.get("discover", discover))
 			fmt = body.get("format", fmt)
-			for key in ("package", "module", "test", "mode"):
-				if body.get(key):
+			# Key PRESENCE, not truthiness: a supplied value is forwarded
+			# as-is so the runner's type checks answer 400 for [] / 0
+			# instead of silently widening the run to the whole project.
+			for key in ("package", "module", "test", "mode", "exclude"):
+				if key in body:
 					opts[key] = body[key]
-			if body.get("include_inherited"):
-				opts["include_inherited"] = True
-			if body.get("exclude"):
-				opts["exclude"] = body["exclude"]  # runner type-checks
+			if "include_inherited" in body:
+				# An explicit body value (true OR false) beats the query.
+				opts["include_inherited"] = bool(body["include_inherited"])
 		# Pinned: the route runs ITS OWN project's tests. A caller
 		# cannot point it at another project (or outside the projects
 		# root) through the body.

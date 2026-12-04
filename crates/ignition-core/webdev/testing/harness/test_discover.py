@@ -1,5 +1,8 @@
 """discover(project, include_inherited): project-scoped discovery."""
 
+import os
+import shutil
+
 
 def _discover(*args):
 	import testing.runner
@@ -60,3 +63,24 @@ def test_traversal_project_name_refused():
 		except ValueError:
 			continue
 		raise AssertionError("expected ValueError for %r" % name)
+
+
+def _write(path, text):
+	handle = open(path, "w")
+	try:
+		handle.write(text)
+	finally:
+		handle.close()
+
+
+def test_non_string_parent_ends_the_chain():
+	projects = os.path.join(os.environ["IGN_TESTING_DATA_DIR"], "projects")
+	root = os.path.join(projects, "Badparent")
+	module_dir = os.path.join(root, "ignition", "script-python", "resources", "bad", "__tests__")
+	try:
+		os.makedirs(module_dir)
+		_write(os.path.join(root, "project.json"), '{"title": "Badparent", "parent": 123}\n')
+		_write(os.path.join(module_dir, "code.py"), "x = 1\n")
+		assert _discover("Badparent", True) == ["bad.__tests__"]
+	finally:
+		shutil.rmtree(root, ignore_errors=True)

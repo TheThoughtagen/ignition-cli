@@ -18,14 +18,14 @@ class _Response(object):
 		self.status = status
 
 
-def _post(body, project="Suite"):
+def _post(body, project="Suite", params=None):
 	"""POST to the route as deployed into `project` (the deploy-time
 	marker substitution ign performs)."""
 	namespace = {"system": sys.modules["system"]}
 	source = open(ROUTE).read().replace("__IGN_CLI_PROJECT__", project)
 	exec compile(source, ROUTE, "exec") in namespace
 	response = _Response()
-	answer = namespace["doPost"]({"data": body, "params": {}, "servletResponse": response}, None)
+	answer = namespace["doPost"]({"data": body, "params": params or {}, "servletResponse": response}, None)
 	return response.status, answer
 
 
@@ -94,3 +94,21 @@ def test_non_string_selector_is_400():
 	for body in ({"package": 5}, {"module": ["a"]}, {"test": {"x": 1}}, {"exclude": 7}):
 		status, answer = _post(body)
 		assert status == 400, (body, status, answer)
+
+
+def test_falsey_invalid_selector_is_400_not_dropped():
+	for body in ({"module": []}, {"exclude": 0}, {"package": []}, {"test": 0, "module": MIXED}):
+		status, answer = _post(body)
+		assert status == 400, (body, status, answer)
+
+
+def test_body_include_inherited_false_overrides_query():
+	status, answer = _post({"discover": True, "include_inherited": False}, project="Child",
+	                       params={"include_inherited": "true"})
+	assert answer["json"]["discovered_modules"] == ["child.__tests__", "shared.__tests__"]
+
+
+def test_unknown_test_selector_is_400():
+	status, answer = _post({"module": MIXED, "test": "test_nope"})
+	assert status == 400, (status, answer)
+	assert MIXED not in sys.modules

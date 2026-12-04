@@ -72,10 +72,9 @@ def test_single_test():
 	assert recorder.calls == ["setup", "test_pass", "teardown"]
 
 
-def test_unknown_single_test_is_an_error():
-	result = _runner().run("Suite", module=MIXED, test="test_nope")
-	assert result["errors"] == 1
-	assert result["passed"] == 0
+def test_unknown_single_test_is_refused():
+	assert _raises_value_error(module=MIXED, test="test_nope")
+	assert MIXED not in sys.modules
 
 
 def test_test_requires_module():
@@ -303,3 +302,56 @@ def test_java_exception_on_import_is_reported():
 	assert first["results"][0]["name"] == "(module import)", first
 	assert "import blew up" in first["results"][0]["message"]
 	assert result["passed"] == 1
+
+
+FOREIGN = """\
+from testing.decorators import test
+
+@test
+def test_foreign():
+	pass
+"""
+
+
+def _foreign_module(module_path, bases):
+	"""A module as another run would have left it in sys.modules."""
+	module = types.ModuleType(module_path)
+	exec FOREIGN in module.__dict__
+	module.__ign_testing_bases__ = tuple(bases)
+	sys.modules[module_path] = module
+	return module
+
+
+def test_overlapping_run_never_reuses_another_chains_module():
+	runner = _runner()
+	parent_bases = runner._script_bases(runner._project_chain("Parent"))
+	_foreign_module("shared.__tests__", parent_bases)
+	try:
+		result = runner.run("Child", module="shared.__tests__")
+	finally:
+		sys.modules.pop("shared.__tests__", None)
+	names = [r["name"] for r in result["modules"][0]["results"]]
+	assert names == ["test_ok"], names
+
+
+def test_untagged_sys_modules_entry_is_not_reused():
+	_foreign_module("shared.__tests__", [])
+	del sys.modules["shared.__tests__"].__ign_testing_bases__
+	try:
+		result = _runner().run("Child", module="shared.__tests__")
+	finally:
+		sys.modules.pop("shared.__tests__", None)
+	names = [r["name"] for r in result["modules"][0]["results"]]
+	assert names == ["test_ok"], names
+
+
+def test_same_chain_module_is_reused():
+	runner = _runner()
+	child_bases = runner._script_bases(runner._project_chain("Child"))
+	_foreign_module("shared.__tests__", child_bases)
+	try:
+		result = runner.run("Child", module="shared.__tests__")
+	finally:
+		sys.modules.pop("shared.__tests__", None)
+	names = [r["name"] for r in result["modules"][0]["results"]]
+	assert names == ["test_foreign"], names
