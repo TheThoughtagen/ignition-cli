@@ -47,7 +47,7 @@ def test_counts():
 	assert result["errors"] == 1
 	assert result["skipped"] == 1
 	assert result["total"] == 5
-	assert result["framework_version"] == "2.0.0"
+	assert result["framework_version"] == "2.0.1"
 	assert [m["module"] for m in result["modules"]] == [MIXED]
 
 
@@ -373,3 +373,132 @@ def test_same_chain_module_is_reused():
 		sys.modules.pop("shared.__tests__", None)
 	names = [r["name"] for r in result["modules"][0]["results"]]
 	assert names == ["test_foreign"], names
+
+
+NATIVE_BODY_IMPORT_ERROR = """\
+import sys
+sys.modules["harness_calls"].calls.append("executed")
+import no_such_module_for_ign_testing
+"""
+
+
+def test_import_error_inside_a_natively_located_module_is_not_re_executed():
+	# The module is natively importable (on sys.path) AND on disk for the
+	# fallback. Its body raises ImportError: that is the module failing,
+	# not the module missing, so the body must run exactly once.
+	import tempfile
+	recorder = _recorder()
+	path_root = tempfile.mkdtemp()
+	package = os.path.join(path_root, "natpkg")
+	os.makedirs(package)
+	_write(os.path.join(package, "__init__.py"), "")
+	_write(os.path.join(package, "__tests__.py"), NATIVE_BODY_IMPORT_ERROR)
+	root = _project("Native", {"natpkg.__tests__": NATIVE_BODY_IMPORT_ERROR})
+	sys.path.insert(0, path_root)
+	try:
+		result = _runner().run("Native")
+	finally:
+		sys.path.remove(path_root)
+		for name in ("natpkg.__tests__", "natpkg"):
+			sys.modules.pop(name, None)
+		shutil.rmtree(root, ignore_errors=True)
+		shutil.rmtree(path_root, ignore_errors=True)
+	assert recorder.calls == ["executed"], recorder.calls
+	entry = result["modules"][0]["results"][0]
+	assert entry["name"] == "(module import)", entry
+	assert "no_such_module_for_ign_testing" in entry["message"], entry
+
+
+UNPRINTABLE = """\
+from testing.decorators import test, setup, teardown
+
+
+class Unprintable(Exception):
+	def __str__(self):
+		raise RuntimeError("__str__ blew up")
+
+
+class UnprintableAssertion(AssertionError):
+	def __str__(self):
+		raise RuntimeError("__str__ blew up")
+
+
+@test
+def test_a_error():
+	raise Unprintable()
+
+
+@test
+def test_b_failure():
+	raise UnprintableAssertion()
+
+
+@test
+def test_c_after():
+	pass
+
+
+@teardown
+def after():
+	raise Unprintable()
+"""
+
+UNPRINTABLE_SETUP = """\
+from testing.decorators import test, setup
+
+
+class Unprintable(Exception):
+	def __str__(self):
+		raise RuntimeError("__str__ blew up")
+
+
+@setup
+def before():
+	raise Unprintable()
+
+
+@test
+def test_never():
+	pass
+"""
+
+UNPRINTABLE_IMPORT = """\
+class Unprintable(Exception):
+	def __str__(self):
+		raise RuntimeError("__str__ blew up")
+
+
+raise Unprintable()
+"""
+
+
+def test_unprintable_exceptions_are_reported_and_the_run_continues():
+	root = _project("Unprintable", {
+		"u.body.__tests__": UNPRINTABLE,
+		"u.import.__tests__": UNPRINTABLE_IMPORT,
+		"u.setup.__tests__": UNPRINTABLE_SETUP,
+		"u.zafter.__tests__": PASSING,
+	})
+	try:
+		result = _runner().run("Unprintable")
+	finally:
+		shutil.rmtree(root, ignore_errors=True)
+	modules = dict((m["module"], m) for m in result["modules"])
+	assert len(modules) == 4, sorted(modules)
+	body = _by_name(modules["u.body.__tests__"])
+	assert body["test_a_error"]["status"] == "error", body
+	assert "Unprintable" in body["test_a_error"]["message"], body
+	assert body["test_b_failure"]["status"] == "failed", body
+	assert "UnprintableAssertion" in body["test_b_failure"]["message"], body
+	assert body["test_c_after"]["status"] == "passed"
+	assert body["(teardown)"]["status"] == "error"
+	assert "Unprintable" in body["(teardown)"]["message"]
+	imported = modules["u.import.__tests__"]["results"][0]
+	assert imported["name"] == "(module import)" and imported["status"] == "error"
+	assert "Unprintable" in imported["message"], imported
+	setup = modules["u.setup.__tests__"]["results"][0]
+	assert setup["name"] == "(setup)" and "Unprintable" in setup["message"], setup
+	assert modules["u.zafter.__tests__"]["passed"] == 1
+	for module in result["modules"]:
+		for entry in module["results"]:
+			assert isinstance(entry["message"], basestring) or entry["message"] is None

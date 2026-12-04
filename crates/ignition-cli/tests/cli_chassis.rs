@@ -228,7 +228,7 @@ fn testing_framework_info_reports_version_and_hash() {
     let envelope: serde_json::Value =
         serde_json::from_slice(&output).expect("framework-info emits JSON");
     let data = &envelope["data"];
-    assert_eq!(data["framework_version"], "2.0.0", "{envelope}");
+    assert_eq!(data["framework_version"], "2.0.1", "{envelope}");
     let hash = data["framework_hash"].as_str().expect("hash is a string");
     assert_eq!(hash.len(), 64);
     assert!(

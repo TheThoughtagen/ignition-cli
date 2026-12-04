@@ -43,7 +43,7 @@ def test_discover_never_runs():
 	assert answer["json"]["discovered_modules"] == [
 		"suite.badsetup.__tests__", "suite.flow_e2e.__tests__", MIXED]
 	assert answer["json"]["count"] == 3
-	assert answer["json"]["framework_version"] == "2.0.0"
+	assert answer["json"]["framework_version"] == "2.0.1"
 	assert recorder.calls == []
 
 
@@ -62,7 +62,7 @@ def test_test_without_module_is_400():
 def test_red_module_run_is_207():
 	status, answer = _post({"module": MIXED})
 	assert status == 207
-	assert answer["json"]["framework_version"] == "2.0.0"
+	assert answer["json"]["framework_version"] == "2.0.1"
 	assert answer["json"]["modules"][0]["module"] == MIXED
 
 
