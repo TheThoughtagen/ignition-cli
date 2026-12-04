@@ -334,6 +334,24 @@ def test_overlapping_run_never_reuses_another_chains_module():
 	assert names == ["test_ok"], names
 
 
+def test_overlap_with_parent_package_present_never_reuses_another_chains_module():
+	# With the parent package in sys.modules, a native __import__ returns the
+	# cached submodule directly; the chain check must still apply to it.
+	runner = _runner()
+	parent_bases = runner._script_bases(runner._project_chain("Parent"))
+	package = types.ModuleType("shared")
+	package.__path__ = []
+	sys.modules["shared"] = package
+	package.__tests__ = _foreign_module("shared.__tests__", parent_bases)
+	try:
+		result = runner.run("Child", module="shared.__tests__")
+	finally:
+		sys.modules.pop("shared.__tests__", None)
+		sys.modules.pop("shared", None)
+	names = [r["name"] for r in result["modules"][0]["results"]]
+	assert names == ["test_ok"], names
+
+
 def test_untagged_sys_modules_entry_is_not_reused():
 	_foreign_module("shared.__tests__", [])
 	del sys.modules["shared.__tests__"].__ign_testing_bases__
