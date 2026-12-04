@@ -14,6 +14,8 @@ import sys
 import types
 import traceback
 
+from java.lang import Throwable
+
 HARNESS_DIR = os.path.dirname(os.path.abspath(__file__))
 FRAMEWORK_DIR = os.path.join(
 	HARNESS_DIR, "..", "ignition", "script-python", "resources", "testing")
@@ -80,7 +82,9 @@ def main(argv):
 				namespace[name]()
 				passed += 1
 				print("PASS %s" % label)
-			except Exception:
+			except (Exception, Throwable):
+				# A Java exception is not an Exception under Jython; one
+				# escaping a test must fail that test, not end the harness.
 				failed.append(label)
 				print("FAIL %s\n%s" % (label, traceback.format_exc()))
 	print("%d passed, %d failed" % (passed, len(failed)))

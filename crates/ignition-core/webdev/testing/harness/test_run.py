@@ -150,3 +150,156 @@ def test_module_removed_by_unit_mode_is_refused():
 
 def test_module_removed_by_exclude_is_refused():
 	assert _raises_value_error(module=MIXED, exclude=["suite.mixed"])
+
+
+def _project(name, modules):
+	"""Write a throwaway project: {dotted __tests__ module: source}.
+	Returns its directory; the caller removes it."""
+	projects = os.path.join(os.environ["IGN_TESTING_DATA_DIR"], "projects")
+	root = os.path.join(projects, name)
+	_write_tree(root, "project.json", '{"title": "%s"}\n' % name)
+	for module_path, source in modules.items():
+		rel = os.path.join("ignition", "script-python", "resources",
+		                   *(module_path.split(".") + ["code.py"]))
+		_write_tree(root, rel, source)
+	return root
+
+
+def _write_tree(root, rel, text):
+	path = os.path.join(root, rel)
+	if not os.path.isdir(os.path.dirname(path)):
+		os.makedirs(os.path.dirname(path))
+	_write(path, text)
+
+
+PASSING = "from testing.decorators import test\n\n@test\ndef test_ok():\n\tpass\n"
+
+
+def test_package_and_exclude_match_whole_components():
+	root = _project("Prefix", {
+		"core.math.__tests__": PASSING,
+		"core.math.inner.__tests__": PASSING,
+		"core.maths.__tests__": PASSING,
+	})
+	try:
+		run = _runner().run
+		selected = [m["module"] for m in run("Prefix", package="core.math")["modules"]]
+		assert selected == ["core.math.__tests__", "core.math.inner.__tests__"], selected
+		kept = [m["module"] for m in run("Prefix", exclude=["core.math"])["modules"]]
+		assert kept == ["core.maths.__tests__"], kept
+	finally:
+		shutil.rmtree(root, ignore_errors=True)
+
+
+def test_is_e2e_module_rule():
+	is_e2e = _runner()._is_e2e_module
+	for path in ("e2e.__tests__", "core.e2e.__tests__", "core.e2e.inner.__tests__",
+	             "child.flow_e2e.__tests__", "flow_e2e.__tests__", "e2e.__TESTS__",
+	             "suite.flow_e2e.__tests__"):
+		assert is_e2e(path), path
+	for path in ("core.__tests__", "core.e2etools.__tests__", "core.mye2e.__tests__",
+	             "core.e2e_tools.__tests__", "suite.mixed.__tests__"):
+		assert not is_e2e(path), path
+
+
+JAVA_RAISING = """\
+import sys
+from java.lang import IllegalArgumentException, IllegalStateException
+from testing.decorators import test, setup, teardown, expected_error
+
+
+def _record(event):
+	recorder = sys.modules.get("harness_calls")
+	if recorder is not None:
+		recorder.calls.append(event)
+
+
+@teardown
+def after():
+	_record("teardown")
+	raise IllegalStateException("teardown blew up")
+
+
+@test
+def test_a_java_error():
+	raise IllegalArgumentException("bad arg")
+
+
+@expected_error(IllegalArgumentException)
+@test
+def test_b_expected_java_error():
+	raise IllegalArgumentException("wanted")
+
+
+@expected_error(ValueError)
+@test
+def test_c_other_java_error():
+	raise IllegalArgumentException("not a ValueError")
+
+
+@test
+def test_d_after():
+	_record("test_d_after")
+"""
+
+JAVA_SETUP = """\
+from java.lang import IllegalStateException
+from testing.decorators import test, setup
+
+
+@setup
+def before():
+	raise IllegalStateException("setup blew up")
+
+
+@test
+def test_never():
+	pass
+"""
+
+
+def test_java_exceptions_are_reported_and_the_run_continues():
+	recorder = _recorder()
+	root = _project("Javaland", {
+		"j.raising.__tests__": JAVA_RAISING,
+		"j.setup.__tests__": JAVA_SETUP,
+		"j.zafter.__tests__": PASSING,
+	})
+	try:
+		result = _runner().run("Javaland")
+	finally:
+		shutil.rmtree(root, ignore_errors=True)
+	modules = dict((m["module"], m) for m in result["modules"])
+	assert sorted(modules) == ["j.raising.__tests__", "j.setup.__tests__",
+	                           "j.zafter.__tests__"], sorted(modules)
+	raising = _by_name(modules["j.raising.__tests__"])
+	assert raising["test_a_java_error"]["status"] == "error", raising
+	assert "bad arg" in raising["test_a_java_error"]["message"]
+	assert raising["test_b_expected_java_error"]["status"] == "passed"
+	assert raising["test_c_other_java_error"]["status"] == "error"
+	assert raising["test_d_after"]["status"] == "passed"
+	assert raising["(teardown)"]["status"] == "error"
+	assert "teardown blew up" in raising["(teardown)"]["message"]
+	assert recorder.calls == ["test_d_after", "teardown"], recorder.calls
+	setup = modules["j.setup.__tests__"]["results"]
+	assert setup[0]["name"] == "(setup)" and setup[0]["status"] == "error"
+	assert "setup blew up" in setup[0]["message"]
+	assert modules["j.zafter.__tests__"]["passed"] == 1
+	assert result["passed"] == 3, result
+	assert result["errors"] == 4, result
+
+
+def test_java_exception_on_import_is_reported():
+	root = _project("Javaimport", {
+		"ji.__tests__": "from java.lang import IllegalStateException\n"
+		                "raise IllegalStateException('import blew up')\n",
+		"jz.__tests__": PASSING,
+	})
+	try:
+		result = _runner().run("Javaimport")
+	finally:
+		shutil.rmtree(root, ignore_errors=True)
+	first = result["modules"][0]
+	assert first["results"][0]["name"] == "(module import)", first
+	assert "import blew up" in first["results"][0]["message"]
+	assert result["passed"] == 1
