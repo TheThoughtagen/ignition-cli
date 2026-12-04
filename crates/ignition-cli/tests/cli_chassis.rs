@@ -194,3 +194,48 @@ fn tui_under_a_pipe_refuses_with_the_interactive_terminal_hint() {
 "#]],
     );
 }
+
+#[test]
+fn testing_run_help_lists_selection_flags() {
+    ign()
+        .args(["testing", "run", "--help"])
+        .assert()
+        .success()
+        .stdout(contains("--test"))
+        .stdout(contains("--mode"))
+        .stdout(contains("--exclude"))
+        .stdout(contains("--include-inherited"));
+}
+
+#[test]
+fn testing_run_test_requires_module_at_parse_time() {
+    ign()
+        .args(["testing", "run", "--project", "p", "--test", "test_x"])
+        .assert()
+        .code(2)
+        .stderr(contains("--module"));
+}
+
+#[test]
+fn testing_framework_info_reports_version_and_hash() {
+    let output = ign()
+        .args(["--json", "testing", "framework-info"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output).expect("framework-info emits JSON");
+    let data = &envelope["data"];
+    assert_eq!(data["framework_version"], "2.0.0", "{envelope}");
+    let hash = data["framework_hash"].as_str().expect("hash is a string");
+    assert_eq!(hash.len(), 64);
+    assert!(
+        data["files"]
+            .as_array()
+            .expect("files list")
+            .iter()
+            .any(|f| f == "testing/runner/code.py")
+    );
+}

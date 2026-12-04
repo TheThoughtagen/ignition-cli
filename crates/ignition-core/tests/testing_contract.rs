@@ -19,7 +19,7 @@
 //! - **the first-touch lazy-compile 500**: retried EXACTLY once
 //!   (the `adopt.rs` warmup behavior, live-pinned).
 
-use ignition_core::actions::testing::{TestingFormat, TestingRunOptions, testing_run};
+use ignition_core::actions::testing::{TestingFormat, TestingMode, TestingRunOptions, testing_run};
 use ignition_core::client::ReqwestGatewayApi;
 
 /// The testing run route path inside any wiremock server.
@@ -498,4 +498,177 @@ async fn format_renders_locally_and_keeps_the_red_verdict() {
             "the route is ALWAYS asked for json — the report is local"
         );
     }
+}
+
+/// Run the options against a probe + one scoped run mock and return
+/// the run leg's body exactly as it went over the wire.
+async fn run_leg_body(opts: &TestingRunOptions) -> serde_json::Value {
+    let server = wiremock::MockServer::start().await;
+    mount_probe(&server).await;
+    let run = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path(ROUTE_PATH))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(green_body()))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let api = ReqwestGatewayApi::for_tests(&server.uri(), None);
+    testing_run(&api, "ign-cli", opts)
+        .await
+        .expect("the run answers");
+    let requests = run.received_requests().await;
+    assert_eq!(requests.len(), 1);
+    serde_json::from_slice(&requests[0].body).expect("run body parses")
+}
+
+/// `--test` rides the body next to its `--module`.
+#[tokio::test]
+async fn test_flag_rides_the_body() {
+    let body = run_leg_body(&TestingRunOptions {
+        module: Some("a.b.__tests__".into()),
+        test: Some("test_pass".into()),
+        ..TestingRunOptions::default()
+    })
+    .await;
+    assert_eq!(
+        body,
+        serde_json::json!({"module": "a.b.__tests__", "test": "test_pass", "format": "json"})
+    );
+}
+
+/// `--mode unit` and repeated `--exclude` ride the body; the defaults
+/// (`all`, no excludes) do not.
+#[tokio::test]
+async fn unit_mode_and_excludes_ride_the_body() {
+    let body = run_leg_body(&TestingRunOptions {
+        mode: TestingMode::Unit,
+        exclude: vec!["a.".into(), "b.".into()],
+        ..TestingRunOptions::default()
+    })
+    .await;
+    assert_eq!(
+        body,
+        serde_json::json!({"mode": "unit", "exclude": ["a.", "b."], "format": "json"})
+    );
+    let default_body = run_leg_body(&TestingRunOptions::default()).await;
+    assert_eq!(default_body, serde_json::json!({"format": "json"}));
+}
+
+/// `--include-inherited` rides only when set.
+#[tokio::test]
+async fn include_inherited_rides_only_when_set() {
+    let body = run_leg_body(&TestingRunOptions {
+        include_inherited: true,
+        ..TestingRunOptions::default()
+    })
+    .await;
+    assert_eq!(
+        body,
+        serde_json::json!({"include_inherited": true, "format": "json"})
+    );
+}
+
+/// `--discover --include-inherited` asks the route for the inherited
+/// list (the probe's own answer is the project's own tests only).
+#[tokio::test]
+async fn discover_include_inherited_asks_for_the_chain() {
+    let server = wiremock::MockServer::start().await;
+    mount_probe(&server).await;
+    let inherited = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path(ROUTE_PATH))
+        .and(wiremock::matchers::body_json(
+            serde_json::json!({"discover": true, "include_inherited": true}),
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "discovered_modules": ["parent.x_test", "proj.foo_test"],
+                "count": 2,
+            })),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let api = ReqwestGatewayApi::for_tests(&server.uri(), None);
+    let result = testing_run(
+        &api,
+        "ign-cli",
+        &TestingRunOptions {
+            discover: true,
+            include_inherited: true,
+            ..TestingRunOptions::default()
+        },
+    )
+    .await
+    .expect("discover answers");
+    assert_eq!(result.modules, vec!["parent.x_test", "proj.foo_test"]);
+    assert_eq!(inherited.received_requests().await.len(), 1);
+}
+
+/// `--test` without `--module` refuses BEFORE any request.
+#[tokio::test]
+async fn test_without_module_refuses_before_any_request() {
+    let server = wiremock::MockServer::start().await;
+    let api = ReqwestGatewayApi::for_tests(&server.uri(), None);
+    let err = testing_run(
+        &api,
+        "ign-cli",
+        &TestingRunOptions {
+            test: Some("test_pass".into()),
+            ..TestingRunOptions::default()
+        },
+    )
+    .await
+    .expect_err("--test alone refuses");
+    assert_eq!(err.code(), "invalid_input");
+    assert!(err.to_string().contains("--test"), "{err}");
+    assert!(err.to_string().contains("--module"), "{err}");
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("received requests")
+            .is_empty(),
+        "the refusal performs ZERO HTTP requests"
+    );
+}
+
+/// The route's 400 (an invalid selection, e.g. a module that is not a
+/// discovered test module) surfaces as `invalid_input` carrying the
+/// route's own message — exit 2, and NO warmup re-run.
+#[tokio::test]
+async fn route_400_is_invalid_input_with_the_route_message_and_no_retry() {
+    let server = wiremock::MockServer::start().await;
+    mount_probe(&server).await;
+    let run = wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path(ROUTE_PATH))
+        .and(wiremock::matchers::body_json(
+            serde_json::json!({"module": "nope.__tests__", "format": "json"}),
+        ))
+        .respond_with(wiremock::ResponseTemplate::new(400).set_body_json(
+            serde_json::json!({"error": "not a test module in scope: nope.__tests__"}),
+        ))
+        .mount_as_scoped(&server)
+        .await;
+    let api = ReqwestGatewayApi::for_tests(&server.uri(), None);
+    let err = testing_run(
+        &api,
+        "ign-cli",
+        &TestingRunOptions {
+            module: Some("nope.__tests__".into()),
+            ..TestingRunOptions::default()
+        },
+    )
+    .await
+    .expect_err("a 400 refuses");
+    assert_eq!(err.code(), "invalid_input");
+    assert_eq!(err.exit_code(), 2);
+    assert!(
+        err.to_string()
+            .contains("not a test module in scope: nope.__tests__"),
+        "{err}"
+    );
+    assert_eq!(
+        run.received_requests().await.len(),
+        1,
+        "a 400 is never retried"
+    );
 }

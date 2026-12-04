@@ -97,6 +97,53 @@ impl TestingFormat {
     }
 }
 
+/// `ign testing framework-info` — the bundled `testing` framework's
+/// identity, the values the release publishes and the Git module pins.
+#[derive(Debug, Serialize)]
+pub struct TestingFrameworkInfo {
+    /// The runner's `FRAMEWORK_VERSION`.
+    pub framework_version: String,
+    /// [`crate::webdev::testing::framework_hash`].
+    pub framework_hash: String,
+    /// The framework files, relative to `resources/` (zip layout).
+    pub files: Vec<String>,
+}
+
+/// The bundled framework's version, hash and file list. Local only.
+pub fn testing_framework_info() -> TestingFrameworkInfo {
+    use crate::webdev::testing::{framework_files, framework_hash, framework_version};
+    TestingFrameworkInfo {
+        framework_version: framework_version().to_string(),
+        framework_hash: framework_hash(),
+        files: framework_files()
+            .into_iter()
+            .map(|(path, _)| path.to_string())
+            .collect(),
+    }
+}
+
+/// Which tests a run includes. `Unit` skips `*_e2e` / `.e2e.`
+/// modules and reports `test_integration_*` functions as skipped
+/// (decided gateway-side by `testing.runner.run`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TestingMode {
+    /// Every discovered test.
+    #[default]
+    All,
+    /// Unit tests only.
+    Unit,
+}
+
+impl TestingMode {
+    /// The flag value / wire name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Unit => "unit",
+        }
+    }
+}
+
 /// `ign testing run` inputs. `discover` / `module` / `package` are
 /// mutually exclusive — enforced HERE as well as in clap (defence in
 /// depth: the TUI and the MCP bridge call the action directly).
@@ -110,6 +157,14 @@ pub struct TestingRunOptions {
     pub package: Option<String>,
     /// The report rendered into `data.report` (see [`TestingFormat`]).
     pub format: TestingFormat,
+    /// Run ONE test function inside `module` (requires `module`).
+    pub test: Option<String>,
+    /// Which tests the run includes (see [`TestingMode`]).
+    pub mode: TestingMode,
+    /// Dotted module prefixes to leave out.
+    pub exclude: Vec<String>,
+    /// Also discover / run the project's inherited (parent chain) tests.
+    pub include_inherited: bool,
 }
 
 /// `ign testing run` result — ALL keys always present (the family
@@ -241,7 +296,14 @@ pub async fn testing_run(
     };
 
     if opts.discover {
-        return Ok(TestingRunResult::discovered(project, &discovered));
+        if !opts.include_inherited {
+            return Ok(TestingRunResult::discovered(project, &discovered));
+        }
+        // The probe answered the project's OWN tests; the chain needs
+        // its own ask.
+        let body = serde_json::json!({"discover": true, "include_inherited": true});
+        let inherited = run_with_warmup(api, project, &body).await?;
+        return Ok(TestingRunResult::discovered(project, &inherited));
     }
 
     // The run leg rides the CLASSIFIED path — 200 and 207 both pass
@@ -265,6 +327,13 @@ fn check_selector_exclusivity(opts: &TestingRunOptions) -> Result<(), CoreError>
             ),
         })
     };
+    if opts.test.is_some() && opts.module.is_none() {
+        return Err(CoreError::InvalidInput {
+            reason: "--test requires --module — a test function is named inside one \
+                     module"
+                .to_string(),
+        });
+    }
     match (opts.discover, opts.module.is_some(), opts.package.is_some()) {
         (true, true, _) => refuse("--discover", "--module"),
         (true, _, true) => refuse("--discover", "--package"),
@@ -320,6 +389,18 @@ fn run_body(opts: &TestingRunOptions) -> serde_json::Value {
     }
     if let Some(package) = &opts.package {
         body.insert("package".to_string(), serde_json::json!(package));
+    }
+    if let Some(test) = &opts.test {
+        body.insert("test".to_string(), serde_json::json!(test));
+    }
+    if opts.mode != TestingMode::All {
+        body.insert("mode".to_string(), serde_json::json!(opts.mode.as_str()));
+    }
+    if !opts.exclude.is_empty() {
+        body.insert("exclude".to_string(), serde_json::json!(opts.exclude));
+    }
+    if opts.include_inherited {
+        body.insert("include_inherited".to_string(), serde_json::json!(true));
     }
     body.insert("format".to_string(), serde_json::json!("json"));
     serde_json::Value::Object(body)

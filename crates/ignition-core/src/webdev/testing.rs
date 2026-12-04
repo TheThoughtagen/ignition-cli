@@ -170,9 +170,131 @@ pub(crate) const PROJECT_MARKER_COUNT: usize = 2;
 /// `/system/webdev/<project>/testing/<route>`).
 pub const TESTING_ROUTES: &[&str] = &["run", "tags"];
 
+/// Where the framework's script package sits inside the bundle.
+const FRAMEWORK_PREFIX: &str = "ignition/script-python/resources/";
+
+/// The framework alone — the `testing` script package, no WebDev
+/// routes — as `(path relative to resources/, contents)`, so paths
+/// start `testing/`. This is what the release zip carries and what
+/// the Git module vendors.
+pub fn framework_files() -> Vec<(&'static str, &'static str)> {
+    TESTING_FILES
+        .iter()
+        .filter_map(|(path, contents)| {
+            path.strip_prefix(FRAMEWORK_PREFIX)
+                .filter(|rel| rel.starts_with("testing/"))
+                .map(|rel| (rel, *contents))
+        })
+        .collect()
+}
+
+/// The framework version: the runner's `FRAMEWORK_VERSION = "x.y.z"`.
+pub fn framework_version() -> &'static str {
+    let runner = framework_files()
+        .into_iter()
+        .find(|(path, _)| *path == "testing/runner/code.py")
+        .map(|(_, contents)| contents)
+        .expect("the runner is in the bundle");
+    runner
+        .lines()
+        .find_map(|line| line.strip_prefix("FRAMEWORK_VERSION = \""))
+        .and_then(|rest| rest.strip_suffix('"'))
+        .expect("the runner declares FRAMEWORK_VERSION")
+}
+
+/// The bundled framework's content hash (see [`framework_hash_of`]).
+pub fn framework_hash() -> String {
+    framework_hash_of(&framework_files())
+}
+
+/// Content hash of a framework file set: lowercase hex SHA-256 of the
+/// concatenation, over files sorted by relative path, of
+/// `"<relpath>\n<lowercase hex sha256 of the file bytes>\n"`.
+/// The Git module re-implements this byte-for-byte to check its
+/// vendored copy; change it only together with that check.
+pub fn framework_hash_of(files: &[(&str, &str)]) -> String {
+    use sha2::{Digest, Sha256};
+    let hex = |bytes: &[u8]| -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let mut sorted: Vec<&(&str, &str)> = files.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    let mut manifest = String::new();
+    for (path, contents) in sorted {
+        manifest.push_str(path);
+        manifest.push('\n');
+        manifest.push_str(&hex(contents.as_bytes()));
+        manifest.push('\n');
+    }
+    hex(manifest.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{PROJECT_MARKER, PROJECT_MARKER_COUNT, TESTING_FILES, TESTING_ROUTES};
+    use super::{
+        PROJECT_MARKER, PROJECT_MARKER_COUNT, TESTING_FILES, TESTING_ROUTES, framework_files,
+        framework_hash, framework_hash_of, framework_version,
+    };
+    use sha2::{Digest, Sha256};
+
+    fn hex_sha256(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// The version ign reports is the runner's own constant.
+    #[test]
+    fn framework_version_matches_runner_constant() {
+        assert_eq!(framework_version(), "2.0.0");
+    }
+
+    /// 64 lowercase hex chars, the same on every call.
+    #[test]
+    fn framework_hash_is_stable_hex64() {
+        let hash = framework_hash();
+        assert_eq!(hash.len(), 64);
+        assert!(
+            hash.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+        assert_eq!(hash, framework_hash());
+    }
+
+    /// The documented algorithm, by hand: sorted by relative path,
+    /// `"<relpath>\n<sha256 hex of bytes>\n"` concatenated, sha256 hex.
+    /// The Git module re-implements this; the vector pins it.
+    #[test]
+    fn framework_hash_known_vector() {
+        let manual = hex_sha256(
+            format!(
+                "testing/a/code.py\n{}\ntesting/b/code.py\n{}\n",
+                hex_sha256(b"x"),
+                hex_sha256(b"y")
+            )
+            .as_bytes(),
+        );
+        let files = [("testing/b/code.py", "y"), ("testing/a/code.py", "x")];
+        assert_eq!(framework_hash_of(&files), manual, "order-independent input");
+    }
+
+    /// The framework is the script package only: no WebDev routes,
+    /// paths relative to `resources/` (zip root `testing/`).
+    #[test]
+    fn framework_files_excludes_webdev_routes() {
+        let files = framework_files();
+        assert_eq!(files.len(), 12, "6 modules x (code.py + resource.json)");
+        assert!(files.iter().all(|(path, _)| path.starts_with("testing/")));
+        assert!(
+            files
+                .iter()
+                .any(|(path, _)| *path == "testing/runner/code.py")
+        );
+    }
 
     /// The bundle carries exactly the pinned marker count — the
     /// substitution contract (every marker replaced at pack).

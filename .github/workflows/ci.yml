@@ -40,6 +40,10 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo build --workspace
       - run: cargo test --workspace
+      # Jython harness for the gateway testing framework (JVM; one OS suffices).
+      - name: testing framework harness
+        if: matrix.os == 'ubuntu-latest'
+        run: ./scripts/test-framework.sh
       # Prove the lean/agent build (no TUI feature) compiles.
       - run: cargo build -p ignition-cli --no-default-features
 

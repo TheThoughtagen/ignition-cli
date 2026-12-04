@@ -4,7 +4,7 @@ Test result formatters: JSON, JUnit XML, and console output.
 Location: testing.reporter
 
 Usage:
-	results = testing.runner.run_all()
+	results = testing.runner.run("MyProject")
 	print testing.reporter.to_console(results)
 	xml = testing.reporter.to_junit_xml(results)
 	json_str = testing.reporter.to_json(results)
@@ -18,7 +18,7 @@ def to_json(results):
 	"""Serialize test results to a JSON string.
 
 	Args:
-		results: Dict from testing.runner.run_all() or run_module()
+		results: Dict from testing.runner.run()
 
 	Returns:
 		str: JSON string
@@ -30,7 +30,7 @@ def to_console(results):
 	"""Format test results as human-readable text for the Script Console.
 
 	Args:
-		results: Dict from testing.runner.run_all()
+		results: Dict from testing.runner.run("MyProject")
 
 	Returns:
 		str: Formatted text output
@@ -42,7 +42,7 @@ def to_console(results):
 
 	modules = results.get("modules", [])
 	if not modules:
-		# Single module result (from run_module)
+		# Single module result (one entry of run()["modules"])
 		modules = [results]
 
 	for mod in modules:
@@ -92,7 +92,7 @@ def to_junit_xml(results):
 	"""Format test results as JUnit XML for CI integration.
 
 	Args:
-		results: Dict from testing.runner.run_all()
+		results: Dict from testing.runner.run("MyProject")
 
 	Returns:
 		str: JUnit XML string
@@ -156,11 +156,22 @@ def to_junit_xml(results):
 	return "\n".join(xml_parts)
 
 
+try:
+	_UNICODE = unicode  # Jython / Python 2
+except NameError:
+	_UNICODE = None  # Python 3: str is already text
+
+
 def _escape_xml(text):
 	"""Escape special XML characters."""
 	if text is None:
 		return ""
-	text = str(text)
+	if _UNICODE is not None and isinstance(text, _UNICODE):
+		# str() on non-ASCII unicode raises UnicodeEncodeError under
+		# Jython/Python 2; the document declares UTF-8, so encode to it.
+		text = text.encode("utf-8")
+	else:
+		text = str(text)
 	# Review round: XML 1.0 forbids most control characters (only
 	# \t \n \r are legal below 0x20) -- strip the rest or the
 	# document is malformed, not just escaped.

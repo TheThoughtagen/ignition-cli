@@ -220,6 +220,8 @@ enum ActionOutput {
     /// envelope and exits 6 afterwards (the `ign lint --strict`
     /// precedent, decided in `main` after the envelope renders).
     TestingRun(actions::testing::TestingRunResult),
+    /// `ign testing framework-info` — local framework identity.
+    TestingFrameworkInfo(actions::testing::TestingFrameworkInfo),
     /// `ign lint` — the doctor-posture delegation result; exit 0
     /// whenever the child ran, findings + child_exit_code + the
     /// parsed report as data (`--strict`'s passthrough is decided
@@ -433,6 +435,7 @@ impl ActionOutput {
             ActionOutput::JvmJfrStatus(result) => render_success(profile, result, compact),
             ActionOutput::JvmJfrStop(result) => render_success(profile, result, compact),
             ActionOutput::TestingRun(result) => render_success(profile, result, compact),
+            ActionOutput::TestingFrameworkInfo(result) => render_success(profile, result, compact),
             ActionOutput::Lint(result) => render_success(profile, result, compact),
             ActionOutput::DeployRender(result) => render_success(profile, result, compact),
             ActionOutput::DeployPlan(result) => render_success(profile, result, compact),
@@ -3145,12 +3148,20 @@ async fn dispatch(cli: Cli, mode: RenderMode) -> (Option<String>, Result<ActionO
                 module,
                 package,
                 format,
+                test,
+                mode,
+                exclude,
+                include_inherited,
             } => {
                 let opts = actions::testing::TestingRunOptions {
                     discover,
                     module,
                     package,
                     format: format.into(),
+                    test,
+                    mode: mode.into(),
+                    exclude,
+                    include_inherited,
                 };
                 match Session::resolve(cli.profile.as_deref()) {
                     Ok(session) => {
@@ -3163,6 +3174,12 @@ async fn dispatch(cli: Cli, mode: RenderMode) -> (Option<String>, Result<ActionO
                     Err(err) => (error_profile(&err), Err(err)),
                 }
             }
+            TestingCommand::FrameworkInfo => (
+                None,
+                Ok(ActionOutput::TestingFrameworkInfo(
+                    actions::testing::testing_framework_info(),
+                )),
+            ),
         },
         // `ign lint` (07-04, INTR-02): LOCAL delegation — no gateway,
         // no credential, no profile resolution at all (the docker-verb

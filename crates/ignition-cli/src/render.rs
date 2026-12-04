@@ -294,6 +294,11 @@ fn render_human(out: &ActionOutput, profile: Option<&str>) {
         ActionOutput::JvmJfrStatus(result) => render_jvm_jfr_status_human(result),
         ActionOutput::JvmJfrStop(result) => render_jvm_jfr_stop_human(result),
         ActionOutput::TestingRun(result) => render_testing_run_human(result),
+        ActionOutput::TestingFrameworkInfo(result) => {
+            println!("framework_version: {}", result.framework_version);
+            println!("framework_hash:    {}", result.framework_hash);
+            println!("files:             {}", result.files.len());
+        }
         ActionOutput::Lint(result) => render_lint_human(result),
         ActionOutput::DeployRender(result) => render_deploy_render_human(result),
         ActionOutput::DeployPlan(result) => render_deploy_plan_human(result),
