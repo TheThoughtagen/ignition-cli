@@ -8,8 +8,9 @@
 //! - **Files.** A gateway-only file is drift. A file a release holds and the
 //!   gateway lacks is not.
 //! - **Tags.** A live tag neither release holds belongs to someone else and is
-//!   not drift. A tag a release holds is compared in configuration only
-//!   ([`diff_properties`]), so a runtime value never counts.
+//!   not drift. A tag a release holds is compared in configuration only, as
+//!   the deploy plan compares it ([`config_diff`]): a runtime value never
+//!   counts, while a UDT definition's member default below `_types_/` does.
 //!
 //! Every result names paths, never content. The comparisons are pure: digests
 //! and nodes in, paths out. [`read_release_tree`] is the one function here that
@@ -28,7 +29,7 @@ use super::git_remote::{GitDir, HostGit, host_failure};
 use super::native_tags::{NativeNode, NativeProvider, TAGS_DIR, encode_fs_name, read_provider};
 use super::project_artifact::{CanonicalDigest, build_artifact};
 use super::projects::ReleaseRecord;
-use super::tag_canon::{CanonOpts, diff_properties, in_types};
+use super::tag_canon::config_diff;
 use super::tag_record::TagRecord;
 use crate::actions::deploy_projects::capped;
 use crate::error::CoreError;
@@ -79,19 +80,10 @@ pub fn drifted_tags(
 }
 
 /// Whether the live node at provider-relative `path` equals the release's
-/// node in configuration. `false` when the release holds no such node.
+/// node in configuration ([`config_diff`], the deploy plan's own comparison).
+/// `false` when the release holds no such node.
 pub fn node_matches(release: Option<&NativeNode>, live: &Value, path: &str) -> bool {
-    let Some(node) = release else {
-        return false;
-    };
-    let opts = CanonOpts {
-        // Below `_types_/` a member's value is the type's default:
-        // configuration, never stripped.
-        strip_values: !in_types(path),
-        created: false,
-        exports: false,
-    };
-    diff_properties(&node.json, live, path, opts).is_empty()
+    release.is_some_and(|node| config_diff(&node.json, live, path).is_empty())
 }
 
 /// A release as its git tag holds it.
@@ -525,6 +517,28 @@ mod tests {
         let new = [provider(&[(T1, atomic("ns=1;s=b"))])];
         let drift = drifted_tags(&live(&[("Other/T9", atomic("ns=1;s=z"))]), &previous, &new);
         assert_eq!(drift, Vec::<String>::new());
+    }
+
+    /// Below `_types_/` a member's `value` is the type's default:
+    /// configuration, so a change to it is drift where a runtime value is not.
+    #[test]
+    fn udt_default_value_change_below_types_is_drift() {
+        const UDT: &str = "_types_/Motor";
+        let udt = |default: i64| {
+            json!({"tagType": "UdtType", "tags": [
+                {"name": "Speed", "tagType": "AtomicTag", "dataType": "Int4", "value": default}
+            ]})
+        };
+        let previous = [provider(&[(UDT, udt(1))])];
+        let new = [provider(&[(UDT, udt(2))])];
+        assert_eq!(
+            drifted_tags(&live(&[(UDT, udt(1))]), &previous, &new),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            drifted_tags(&live(&[(UDT, udt(3))]), &previous, &new),
+            ["P/_types_/Motor"]
+        );
     }
 
     #[test]
