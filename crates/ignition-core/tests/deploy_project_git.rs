@@ -1958,6 +1958,7 @@ mod published {
                 release: self.release.clone(),
                 allow_downgrade: false,
                 allow_first_change: Some("first deploy of the rig".to_string()),
+                allow_release_drift: None,
                 discard_gateway_changes: self.discard.clone(),
                 allow_git_sync_hazards: self.hazard_ack.clone(),
                 allow_destructive: false,
@@ -2499,6 +2500,17 @@ mod published {
         let json = serde_json::to_value(git).expect("json");
         assert!(json["expected_drift"].is_null());
         assert_eq!(json["expected_drift_complete"], false);
+    }
+
+    /// R3: a project the git module manages keeps its own gates, so the
+    /// release drift check does not run and says so.
+    #[tokio::test]
+    async fn release_drift_not_checked_for_a_git_managed_project() {
+        use ignition_core::deploy::release_drift::DriftStatus;
+        let rig = Rig::new();
+        let result = rig.check().await.expect("the check completes");
+        assert_eq!(result.release_drift.status, DriftStatus::NotChecked);
+        assert_eq!(result.release_drift.reason.as_deref(), Some("git_managed"));
     }
 
     #[tokio::test]

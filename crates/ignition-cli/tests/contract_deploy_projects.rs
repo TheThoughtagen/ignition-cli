@@ -346,25 +346,59 @@ async fn projects_check_first_deploy_change_refuses() {
     assert_only_gets(&methods(&server).await);
 }
 
-/// K13: the gateway no longer holds what `ign` last deployed. A warning in
-/// the result, not a refusal.
+/// The gateway holds a script body neither the recorded release nor this one
+/// has: refused, naming the path and the flag; with the flag the check
+/// completes and lists it.
 #[tokio::test]
-async fn projects_check_live_drift_warns() {
+async fn projects_check_live_drift_refuses() {
     let fx = fixture();
+    git_ignore_runs(&fx);
+    git_in(&fx.repo, &["add", "-A"]);
+    git_in(&fx.repo, &["commit", "-q", "-m", "v0.9.0"]);
+    git_in(&fx.repo, &["tag", "v0.9.0"]);
     put_record(&fx, "v0.9.0");
     let server = MockServer::start().await;
     mount_list(&server, &["CapApp"]).await;
     mount_find_found(&server).await;
     mount_export(&server, export_zip(CODE_V2, true)).await;
 
-    let data = data_of(&run(&server, &check_args(&fx, "dev")));
+    let out = run(&server, &check_args(&fx, "dev"));
+    assert_eq!(out.status.code(), Some(2));
+    let err = error_of(&out);
+    assert_eq!(err["error"]["code"], "destructive_change_refused");
+    let message = err["error"]["message"].as_str().expect("message");
+    for needle in [
+        "release_drift",
+        "ignition/script-python/cap/code.py",
+        "--allow-release-drift",
+    ] {
+        assert!(message.contains(needle), "{needle}: {message}");
+    }
+    assert_only_gets(&methods(&server).await);
+
+    let args = args_with(
+        &fx,
+        "v1.0.0",
+        &["--allow-release-drift", "the hotfix is void"],
+    );
+    let data = data_of(&run(&server, &args));
     assert_eq!(data["action"], "import");
     assert_eq!(data["live_matches_last_deploy"], false);
     assert_eq!(data["recorded_sha256"], "a".repeat(64));
-    let warnings = data["warnings"].as_array().expect("warnings");
-    assert_eq!(warnings.len(), 1, "{data}");
-    let text = warnings[0].as_str().expect("text");
-    assert!(text.contains("CapApp") && text.contains("v0.9.0"), "{text}");
+    assert_eq!(
+        data["release_drift"],
+        json!({
+            "status": "found",
+            "reason": null,
+            "previous_release": "v0.9.0",
+            "files": ["ignition/script-python/cap/code.py"],
+            "files_count": 1,
+            "tags": [],
+            "tags_count": 0,
+            "allowed": "the hotfix is void"
+        })
+    );
+    assert_only_gets(&methods(&server).await);
 }
 
 #[tokio::test]
@@ -1065,6 +1099,12 @@ fn put_record(fx: &Fixture, release: &str) {
     put_record_sha(fx, release, &"a".repeat(64));
 }
 
+/// [`put_record`] naming the live project whose script body is `code`: the
+/// gateway still holds what the last deploy left.
+fn put_live_record(fx: &Fixture, release: &str, code: &[u8]) {
+    put_record_sha(fx, release, &export_sha(&export_zip(code, true)));
+}
+
 /// [`put_record`] naming the artifact digest the last deploy left.
 fn put_record_sha(fx: &Fixture, release: &str, artifact_sha256: &str) {
     use ignition_core::deploy::projects::ReleaseRecord;
@@ -1230,7 +1270,7 @@ async fn projects_check_overlong_first_change_reason_refuses() {
 }
 
 /// The human check says what the apply would do for the record-only case, and
-/// prints the drift warning.
+/// prints the release drift line.
 #[tokio::test]
 async fn projects_check_human_record_and_drift_lines() {
     let fx = fixture();
@@ -1252,6 +1292,10 @@ async fn projects_check_human_record_and_drift_lines() {
         stdout.contains("release: v1.0.0 (last deployed by this tool: none)"),
         "{stdout}"
     );
+    assert!(
+        stdout.contains("release drift: not checked (no_release_record)"),
+        "{stdout}"
+    );
 
     put_record(&fx, "v0.9.0");
     let out = run(&server, &args);
@@ -1261,12 +1305,8 @@ async fn projects_check_human_record_and_drift_lines() {
         stdout.contains("release: v1.0.0 (last deployed by this tool: v0.9.0)"),
         "{stdout}"
     );
-    assert!(
-        stdout.contains(
-            "warning: project CapApp: the live project no longer matches the last release this tool deployed (v0.9.0)"
-        ),
-        "{stdout}"
-    );
+    // The live project is this release, so nothing drifted.
+    assert!(stdout.contains("release drift: none"), "{stdout}");
 }
 
 /// The repo's `project.json` with a `parent`.
@@ -1544,7 +1584,7 @@ fn position(requests: &[(String, String)], verb: &str, needle: &str) -> Vec<usiz
 async fn projects_apply_imports_and_records() {
     let fx = fixture();
     git_ignore_runs(&fx);
-    put_record(&fx, "v1.0.0");
+    put_live_record(&fx, "v1.0.0", CODE_V2);
     let hash = artifact_hash(&fx);
     let server = MockServer::start().await;
     let old = export_zip(CODE_V2, true);
@@ -1815,7 +1855,7 @@ async fn projects_apply_bad_hash_format() {
 async fn projects_apply_needs_yes() {
     let fx = fixture();
     git_ignore_runs(&fx);
-    put_record(&fx, "v1.0.0");
+    put_live_record(&fx, "v1.0.0", CODE_V2);
     let hash = artifact_hash(&fx);
     let server = MockServer::start().await;
     mount_deployable(
@@ -1932,7 +1972,7 @@ fn record_path(fx: &Fixture) -> PathBuf {
 async fn projects_apply_unverified_exit_6() {
     let fx = fixture();
     git_ignore_runs(&fx);
-    put_record(&fx, "v1.0.0");
+    put_live_record(&fx, "v1.0.0", CODE_V2);
     let record_before = std::fs::read(record_path(&fx)).expect("record");
     let hash = artifact_hash(&fx);
     let server = MockServer::start().await;
@@ -2034,7 +2074,7 @@ async fn projects_apply_unverified_create_has_no_restore_command() {
 async fn projects_apply_human_output() {
     let fx = fixture();
     git_ignore_runs(&fx);
-    put_record(&fx, "v1.0.0");
+    put_live_record(&fx, "v1.0.0", CODE_V2);
     let hash = artifact_hash(&fx);
     let server = MockServer::start().await;
     mount_unverifiable(&server).await;
@@ -2098,7 +2138,7 @@ async fn projects_apply_human_output() {
 async fn projects_apply_verified_human_has_no_verdict_lines() {
     let fx = fixture();
     git_ignore_runs(&fx);
-    put_record(&fx, "v1.0.0");
+    put_live_record(&fx, "v1.0.0", CODE_V2);
     let hash = artifact_hash(&fx);
     let server = MockServer::start().await;
     mount_deployable(
@@ -2138,7 +2178,7 @@ async fn projects_apply_verified_human_has_no_verdict_lines() {
 async fn projects_apply_designer_open_refuses() {
     let fx = fixture();
     git_ignore_runs(&fx);
-    put_record(&fx, "v1.0.0");
+    put_live_record(&fx, "v1.0.0", CODE_V2);
     let hash = artifact_hash(&fx);
     let server = MockServer::start().await;
     mount_deployable(
@@ -2183,7 +2223,7 @@ async fn projects_apply_designer_open_refuses() {
 async fn projects_apply_designers_proceed_records() {
     let fx = fixture();
     git_ignore_runs(&fx);
-    put_record(&fx, "v1.0.0");
+    put_live_record(&fx, "v1.0.0", CODE_V2);
     let hash = artifact_hash(&fx);
     let server = MockServer::start().await;
     mount_deployable(
@@ -2233,7 +2273,7 @@ async fn projects_apply_designers_proceed_records() {
 async fn projects_apply_wrong_target_refuses() {
     let fx = fixture();
     git_ignore_runs(&fx);
-    put_record(&fx, "v1.0.0");
+    put_live_record(&fx, "v1.0.0", CODE_V2);
     let hash = artifact_hash(&fx);
     let server = MockServer::start().await;
     mount_deployable(
@@ -2630,7 +2670,7 @@ async fn canary_apply(human: bool) {
     let what = if human { "apply, human" } else { "apply, json" };
     let fx = canary_fixture();
     git_ignore_runs(&fx);
-    put_record(&fx, "v1.0.0");
+    put_live_record(&fx, "v1.0.0", CANARY_LIVE);
     let hash = artifact_hash(&fx);
     let server = MockServer::start().await;
     mount_deployable(
@@ -2682,7 +2722,7 @@ async fn canary_unverified(human: bool) {
     };
     let fx = canary_fixture();
     git_ignore_runs(&fx);
-    put_record(&fx, "v1.0.0");
+    put_live_record(&fx, "v1.0.0", CANARY_LIVE);
     let record_before = std::fs::read(record_path(&fx)).expect("record");
     let hash = artifact_hash(&fx);
     let server = MockServer::start().await;
@@ -2727,7 +2767,7 @@ async fn projects_canary_check_and_verdict() {
         let what = if human { "check, human" } else { "check, json" };
         let fx = canary_fixture();
         git_ignore_runs(&fx);
-        put_record(&fx, "v1.0.0");
+        put_live_record(&fx, "v1.0.0", CANARY_LIVE);
         let server = MockServer::start().await;
         mount_list(&server, &["CapApp"]).await;
         mount_find_found(&server).await;
@@ -2809,7 +2849,7 @@ async fn projects_canary_refusals() {
     {
         let fx = canary_fixture();
         git_ignore_runs(&fx);
-        put_record(&fx, "v1.0.0");
+        put_live_record(&fx, "v1.0.0", CANARY_LIVE);
         let server = MockServer::start().await;
         mount_deployable(
             &server,
@@ -2828,7 +2868,7 @@ async fn projects_canary_refusals() {
     {
         let fx = canary_fixture();
         git_ignore_runs(&fx);
-        put_record(&fx, "v1.0.0");
+        put_live_record(&fx, "v1.0.0", CANARY_LIVE);
         let hash = artifact_hash(&fx);
         let server = MockServer::start().await;
         mount_deployable(
@@ -2850,7 +2890,7 @@ async fn projects_canary_refusals() {
     {
         let fx = canary_fixture();
         git_ignore_runs(&fx);
-        put_record(&fx, "v1.0.0");
+        put_live_record(&fx, "v1.0.0", CANARY_LIVE);
         let hash = artifact_hash(&fx);
         let server = MockServer::start().await;
         mount_deployable(
@@ -2872,7 +2912,7 @@ async fn projects_canary_refusals() {
     {
         let fx = canary_fixture();
         git_ignore_runs(&fx);
-        put_record(&fx, "v1.0.0");
+        put_live_record(&fx, "v1.0.0", CANARY_LIVE);
         let hash = artifact_hash(&fx);
         let record_before = std::fs::read(record_path(&fx)).expect("record");
         let server = MockServer::start().await;
@@ -2919,7 +2959,7 @@ async fn projects_canary_refusals() {
     {
         let fx = canary_fixture();
         git_ignore_runs(&fx);
-        put_record(&fx, "v1.0.0");
+        put_live_record(&fx, "v1.0.0", CANARY_LIVE);
         let hash = artifact_hash(&fx);
         let record_before = std::fs::read(record_path(&fx)).expect("record");
         let server = MockServer::start().await;

@@ -1770,6 +1770,7 @@ async fn deploy_in_process_with(
         release: release.to_string(),
         allow_downgrade: false,
         allow_first_change: flags.first_change.then(|| REASON.to_string()),
+        allow_release_drift: None,
         discard_gateway_changes: flags.discard_gateway_changes.clone(),
         allow_git_sync_hazards: flags.allow_git_sync_hazards.clone(),
         allow_destructive: false,

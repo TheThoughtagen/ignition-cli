@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::fake_projects::FakeProjects;
-use common::git_fixture::{GitFixture, members_of};
+use common::git_fixture::{GitFixture, members_of, provider_files, tag_tree};
 use ignition_core::actions::deploy::load_target;
 use ignition_core::actions::deploy_projects::{
     DeployRehearsalResult, LoadedProject, NoProjectsObserver, ProjectGateway, ProjectsInput,
@@ -222,6 +222,7 @@ impl Checkout {
             release: self.release.clone(),
             allow_downgrade: false,
             allow_first_change: None,
+            allow_release_drift: None,
             discard_gateway_changes: None,
             allow_git_sync_hazards: None,
             allow_destructive: false,
@@ -279,6 +280,16 @@ impl Checkout {
 /// The production gateway: the repo's project, recorded, and `PlantA`
 /// holding `tree` with STANDARD settings.
 async fn production(repo: &Checkout, tree: Value) -> FakeProjects {
+    // The recorded v0.9.0 left this project and these tags there.
+    let (project, tags) = (members(), provider_files(&tree, PROVIDER));
+    tag_tree(
+        &repo.repo,
+        "v0.9.0",
+        project
+            .iter()
+            .map(|(rel, bytes)| (*rel, &bytes[..]))
+            .chain(tags.iter().map(|(rel, bytes)| (rel.as_str(), &bytes[..]))),
+    );
     let gateway = FakeProjects::new()
         .with_project(PROJECT, None, false, &members())
         .with_tag_tree(PROVIDER, tree);
@@ -556,6 +567,30 @@ async fn a_rehearsal_stays_green_when_the_rig_starts_a_provider_late() {
     assert!(calls.len() >= 2, "{calls:?}");
     assert_eq!(calls[0], seed, "{calls:?}");
     assert_eq!(calls[1], seed, "{calls:?}");
+}
+
+/// The release drift gate is the apply's and the check's: over a production
+/// gateway whose recorded release cannot be read both refuse, and a rehearsal,
+/// which only reads production, still runs.
+#[tokio::test]
+async fn a_rehearsal_skips_the_release_drift_gate() {
+    let (repo, prod) = shape_change().await;
+    std::fs::remove_dir_all(repo.repo.join(".git/refs/tags")).expect("rm the tag");
+    std::fs::create_dir(repo.repo.join(".git/refs/tags")).expect("mkdir");
+
+    let input = repo.input();
+    let loaded = load_project(&input).expect("the repo loads");
+    let err = deploy_projects_prepare(&loaded, &input, &surfaces(&prod, &repo.host()))
+        .await
+        .expect_err("the apply refuses");
+    assert!(
+        err.to_string().contains("release_drift_unverifiable"),
+        "{err}"
+    );
+
+    let (result, writes) = rehearse(&repo, &prod, &rig_gateway()).await;
+    assert!(result.expect("a verdict").ok);
+    assert_eq!(writes, 0, "production took no write");
 }
 
 /// A green rehearsal of a shape-changing run: the seed holds production's

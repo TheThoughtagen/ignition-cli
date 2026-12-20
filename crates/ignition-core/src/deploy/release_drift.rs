@@ -14,17 +14,23 @@
 //! Every result names paths, never content. The comparisons are pure: digests
 //! and nodes in, paths out. [`read_release_tree`] is the one function here that
 //! reads git: it gets the previous release's digest and nodes out of the
-//! operator's checkout.
+//! operator's checkout. [`DriftCheck`] is the gate `deploy projects` runs: it
+//! reads the previous release only when that can change the answer, and refuses
+//! unless `--allow-release-drift <REASON>` was given.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use serde::Serialize;
 use serde_json::Value;
 
 use super::git_remote::{GitDir, HostGit, host_failure};
 use super::native_tags::{NativeNode, NativeProvider, TAGS_DIR, encode_fs_name, read_provider};
 use super::project_artifact::{CanonicalDigest, build_artifact};
+use super::projects::ReleaseRecord;
 use super::tag_canon::{CanonOpts, diff_properties, in_types};
+use super::tag_record::TagRecord;
+use crate::actions::deploy_projects::capped;
 use crate::error::CoreError;
 
 /// The live member keys whose content equals neither release's, byte-sorted.
@@ -161,6 +167,206 @@ fn provider_absent(tree: &Path, name: &str) -> bool {
     };
     missing(format!("{TAGS_DIR}/{name}"))
         && missing(format!("{TAGS_DIR}/{}.json", encode_fs_name(name)))
+}
+
+/// What the check concluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriftStatus {
+    /// Every live file and tag compared equals one of the two releases.
+    None,
+    /// Some equal neither, and `--allow-release-drift` let the deploy go on.
+    Found,
+    /// The check was not made; `reason` says why.
+    NotChecked,
+}
+
+/// `data.release_drift`: live files and tags that equal neither the previous
+/// release nor the one being deployed. Paths only, never content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReleaseDriftReport {
+    /// What the check concluded.
+    pub status: DriftStatus,
+    /// Why it was not made (`no_release_record`, `git_managed`, `rehearsal`,
+    /// `rollback_run`, `previous_release_unreadable`); null when it was.
+    pub reason: Option<String>,
+    /// The release the gateway last received, as recorded; null without a
+    /// record.
+    pub previous_release: Option<String>,
+    /// Project member keys equal to neither release, byte-sorted, capped.
+    pub files: Vec<String>,
+    /// Full count of those files.
+    pub files_count: usize,
+    /// Tags equal to neither release (`<provider>/<path>`), byte-sorted,
+    /// capped.
+    pub tags: Vec<String>,
+    /// Full count of those tags.
+    pub tags_count: usize,
+    /// The `--allow-release-drift` reason, when it let a refusal pass.
+    pub allowed: Option<String>,
+}
+
+impl ReleaseDriftReport {
+    /// The check was not made, for `reason`.
+    pub fn not_checked(reason: &str, previous_release: Option<&str>) -> Self {
+        Self {
+            status: DriftStatus::NotChecked,
+            reason: Some(reason.to_string()),
+            ..Self::none(previous_release)
+        }
+    }
+
+    fn none(previous_release: Option<&str>) -> Self {
+        Self {
+            status: DriftStatus::None,
+            reason: None,
+            previous_release: previous_release.map(str::to_string),
+            files: Vec::new(),
+            files_count: 0,
+            tags: Vec::new(),
+            tags_count: 0,
+            allowed: None,
+        }
+    }
+}
+
+/// The drift check of one deploy over a release record: what is live and the
+/// new release, both already read.
+pub struct DriftCheck<'a> {
+    /// The checkout that holds the previous release's tag.
+    pub repo: &'a Path,
+    /// The release the gateway last received.
+    pub record: &'a ReleaseRecord,
+    /// The live project's digest; `None` when the gateway lacks the project.
+    pub live: Option<&'a CanonicalDigest>,
+    /// The new release's digest.
+    pub new: &'a CanonicalDigest,
+    /// The live nodes of the owned providers, keyed as [`drifted_tags`] takes
+    /// them.
+    pub live_tags: &'a BTreeMap<String, BTreeMap<String, Value>>,
+    /// The new release's owned providers.
+    pub new_tags: &'a [NativeProvider],
+    /// The tag record of each owned provider.
+    pub tag_records: &'a BTreeMap<String, TagRecord>,
+    /// The `--allow-release-drift` reason.
+    pub allow: Option<&'a str>,
+}
+
+impl DriftCheck<'_> {
+    /// Compare, and refuse drift (gate `release_drift`) or a previous release
+    /// that cannot be read (gate `release_drift_unverifiable`) unless the
+    /// reason was given, which is then a warning. No git runs when the
+    /// previous release cannot change the answer.
+    pub async fn run(
+        &self,
+        git: &HostGit,
+        warnings: &mut Vec<String>,
+    ) -> Result<ReleaseDriftReport, CoreError> {
+        let project = &self.record.project;
+        let release = self.record.release.as_str();
+        let files_need = self.files_need_previous();
+        let tags_need = self.tags_need_previous();
+        if !files_need && !tags_need {
+            return Ok(ReleaseDriftReport::none(Some(release)));
+        }
+        let providers: Vec<String> = self.new_tags.iter().map(|p| p.name.clone()).collect();
+        let previous = match read_release_tree(git, self.repo, release, &providers).await {
+            Ok(TreeRead::Read(tree)) => tree,
+            // No such tag, or a tree that is no valid project: nothing to
+            // compare with, which is never "no drift".
+            Ok(TreeRead::TagMissing) | Err(CoreError::DeployTreeInvalid(_)) => {
+                let Some(reason) = self.allow else {
+                    return Err(CoreError::DestructiveChangeRefused {
+                        gate: "release_drift_unverifiable".to_string(),
+                        keys: vec![release.to_string()],
+                        count: 1,
+                    });
+                };
+                warnings.push(format!(
+                    "project {project}: the previous release {release} cannot be read from \
+                     --repo, so changes made on the gateway were not looked for \
+                     (--allow-release-drift: {reason})"
+                ));
+                return Ok(ReleaseDriftReport {
+                    allowed: Some(reason.to_string()),
+                    ..ReleaseDriftReport::not_checked("previous_release_unreadable", Some(release))
+                });
+            }
+            Err(other) => return Err(other),
+        };
+        let files = match self.live {
+            Some(live) if files_need => drifted_files(live, &previous.digest, self.new),
+            _ => Vec::new(),
+        };
+        let tags = if tags_need {
+            drifted_tags(self.live_tags, &previous.providers, self.new_tags)
+        } else {
+            Vec::new()
+        };
+        if files.is_empty() && tags.is_empty() {
+            return Ok(ReleaseDriftReport::none(Some(release)));
+        }
+        let Some(reason) = self.allow else {
+            let keys: Vec<String> = files
+                .into_iter()
+                .chain(tags.into_iter().map(|tag| format!("tag:{tag}")))
+                .collect();
+            return Err(CoreError::DestructiveChangeRefused {
+                gate: "release_drift".to_string(),
+                count: keys.len(),
+                keys,
+            });
+        };
+        warnings.push(format!(
+            "project {project}: the deploy goes over {} file(s) and {} tag(s) that equal neither \
+             {release} nor this release (--allow-release-drift: {reason})",
+            files.len(),
+            tags.len()
+        ));
+        let (files, files_count) = capped(files);
+        let (tags, tags_count) = capped(tags);
+        Ok(ReleaseDriftReport {
+            status: DriftStatus::Found,
+            files,
+            files_count,
+            tags,
+            tags_count,
+            allowed: Some(reason.to_string()),
+            ..ReleaseDriftReport::none(Some(release))
+        })
+    }
+
+    /// Whether a live file could be drift: the live project is neither the new
+    /// release nor what the record says was deployed, and some live file
+    /// differs from the new release.
+    fn files_need_previous(&self) -> bool {
+        self.live.is_some_and(|live| {
+            live.sha256 != self.new.sha256
+                && live.sha256 != self.record.artifact_sha256
+                && live
+                    .members
+                    .iter()
+                    .any(|(key, hash)| self.new.members.get(key) != Some(hash))
+        })
+    }
+
+    /// Whether a live tag could be drift: some live node the new release or
+    /// the provider's tag record lists differs from the new release's.
+    fn tags_need_previous(&self) -> bool {
+        self.live_tags.iter().any(|(provider, nodes)| {
+            let new = self.new_tags.iter().find(|p| &p.name == provider);
+            let recorded: BTreeSet<&str> = self
+                .tag_records
+                .get(provider)
+                .map(|r| r.nodes.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+            nodes.iter().any(|(path, live)| {
+                let node = new.and_then(|p| p.nodes.get(path));
+                (node.is_some() || recorded.contains(path.as_str()))
+                    && !node_matches(node, live, path)
+            })
+        })
+    }
 }
 
 #[cfg(test)]

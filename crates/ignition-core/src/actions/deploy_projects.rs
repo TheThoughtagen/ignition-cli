@@ -28,8 +28,15 @@
 //! `destructive_change_refused` gate `first_deploy` unless
 //! `--allow-first-change <REASON>` (D-12). A live project that equals the
 //! artifact plans `record` (only the record is written, K14), or `skip` when
-//! the record already names this release. A live project that no longer
-//! matches the artifact digest the record holds is a warning (K13).
+//! the record already names this release. Over a record, a live file or tag
+//! that equals neither the recorded release (read from its git tag in
+//! `--repo`) nor this one was changed on the gateway: it refuses
+//! `destructive_change_refused` gate `release_drift`, or gate
+//! `release_drift_unverifiable` when that release cannot be read, unless
+//! `--allow-release-drift <REASON>` ([`crate::deploy::release_drift`]). A
+//! project the git module manages has its own gates instead. When an
+//! unfinished run's host journal is there, the refusal is
+//! `deploy_journal_present`, which names the command that undoes the run.
 //!
 //! ## The write path (25-11)
 //!
@@ -102,9 +109,10 @@
 //! project, release, check, action, would_change, artifact_sha256,
 //! live_sha256, members, removed, removed_count, excluded, excluded_count,
 //! unmanaged, unmanaged_count, parent, previous_release, recorded_sha256,
-//! live_matches_last_deploy, allow_downgrade, allow_first_change, warnings,
-//! run_id, run_dir, record_written, restore_command, children, missing_tags,
-//! missing_tags_count, missing_tags_unknown_providers,
+//! live_matches_last_deploy, release_drift, allow_downgrade,
+//! allow_first_change, warnings, run_id, run_dir, record_written,
+//! restore_command, children, missing_tags, missing_tags_count,
+//! missing_tags_unknown_providers,
 //! missing_tags_unknown_providers_count, missing_tags_unavailable,
 //! missing_tags_limit, tags, outcome, ok, slug`. Later plans add keys
 //! additively.
@@ -316,6 +324,7 @@ use crate::deploy::projects::{
     check_tag_ownership, gateway_manifest_rel, load_project_file, load_provider_settings,
     member_delta, parent_chain, read_project_meta,
 };
+use crate::deploy::release_drift::{DriftCheck, ReleaseDriftReport};
 use crate::deploy::tag_apply::{
     AppliedSteps, Carried, ImportBatch, REMOVED_PROPERTY_POLICY, TAG_DELETE_DESCENDANTS, carried,
     created_deletes_now, delete_calls, import_batches, rollback_over_cap, rollback_plan,
@@ -720,6 +729,10 @@ pub struct ProjectsInput {
     /// `--allow-first-change <REASON>`: let the first `ign` deploy of a
     /// project change what the gateway runs (D-12). 1 to 500 characters.
     pub allow_first_change: Option<String>,
+    /// `--allow-release-drift <REASON>`: let the deploy overwrite live files
+    /// and tags that equal neither the previous release nor this one, or go on
+    /// when the previous release cannot be read. 1 to 500 characters.
+    pub allow_release_drift: Option<String>,
     /// `--discard-gateway-changes <REASON>` (D-05): let the deploy overwrite
     /// gateway repo work that is uncommitted, unpushed or not merged into the
     /// release. 1 to 500 characters; the reason is read by the git gate (27-15).
@@ -755,8 +768,8 @@ pub struct ProjectsInput {
 /// The longest `--allow-first-change` reason accepted.
 pub const FIRST_CHANGE_REASON_MAX: usize = 500;
 
-/// The longest `--discard-gateway-changes` or `--allow-git-sync-hazards`
-/// reason accepted (the same bound as `--allow-first-change`).
+/// The longest `--allow-release-drift`, `--discard-gateway-changes` or
+/// `--allow-git-sync-hazards` reason accepted (the same bound as `--allow-first-change`).
 pub const OVERRIDE_REASON_MAX: usize = FIRST_CHANGE_REASON_MAX;
 
 /// Everything read offline.
@@ -830,6 +843,7 @@ fn load_with(input: &ProjectsInput, release: Release) -> Result<LoadedProject, C
         }
     }
     for (flag, reason) in [
+        ("--allow-release-drift", &input.allow_release_drift),
         ("--discard-gateway-changes", &input.discard_gateway_changes),
         ("--allow-git-sync-hazards", &input.allow_git_sync_hazards),
     ] {
@@ -1195,8 +1209,12 @@ pub struct DeployProjectsResult {
     /// of what this tool last deployed; null when there is no record.
     pub recorded_sha256: Option<String>,
     /// Whether the live project still equals `recorded_sha256`; null without
-    /// a record or without a live project. False is a warning (K13).
+    /// a record or without a live project (K13). What differs is in
+    /// `release_drift`.
     pub live_matches_last_deploy: Option<bool>,
+    /// Live files and tags that equal neither the previous release nor this
+    /// one, or why they were not looked for.
+    pub release_drift: ReleaseDriftReport,
     /// Whether `--allow-downgrade` was given.
     pub allow_downgrade: bool,
     /// The `--allow-first-change` reason, as given; null without the flag.
@@ -1338,7 +1356,7 @@ fn restore_command(project: &str, run_dir_rel: &str) -> String {
     )
 }
 
-fn capped(mut items: Vec<String>) -> (Vec<String>, usize) {
+pub(crate) fn capped(mut items: Vec<String>) -> (Vec<String>, usize) {
     let count = items.len();
     items.truncate(LIST_CAP);
     (items, count)
@@ -2263,6 +2281,39 @@ async fn deploy_projects_prepare_with(
         Some(plan) => plan_owned_groups(loaded, surfaces, plan, &tag_records, &tag_live).await?,
         None => Vec::new(),
     };
+    // Live files and tags neither release holds (changed on the gateway after
+    // the last deploy), in `--check` too and before any write.
+    let recorded_release = record.as_ref().map(|r| r.release.as_str());
+    let release_drift = if mode == git::GitMode::Report {
+        ReleaseDriftReport::not_checked("rehearsal", recorded_release)
+    } else if prepared_git.is_some() || backup_git.is_some() {
+        // The git gates compare the live project with the gateway's own repo.
+        ReleaseDriftReport::not_checked("git_managed", recorded_release)
+    } else if let Some(record) = &record {
+        DriftCheck {
+            repo: &input.repo,
+            record,
+            live: live.as_ref(),
+            new: artifact,
+            live_tags: &tag_live,
+            new_tags: &loaded.owned_tags,
+            tag_records: &tag_records,
+            allow: input.allow_release_drift.as_deref(),
+        }
+        .run(&surfaces.host.host_git(), &mut warnings)
+        .await
+        // An unfinished run left the live content half changed, and an apply
+        // refuses over its journal anyway: name the command that undoes the
+        // run, not the drift it caused.
+        .map_err(|err| match (&journal, err) {
+            (Some(journal), CoreError::DestructiveChangeRefused { .. }) => {
+                project_journal_present(loaded, &input.env, &journal.run_id)
+            }
+            (_, err) => err,
+        })?
+    } else {
+        ReleaseDriftReport::not_checked("no_release_record", None)
+    };
     drop(tag_live);
     // What the project uses that the target lacks is reported here, after
     // the gates that can refuse and before the plan is built. A warning only:
@@ -2279,12 +2330,6 @@ async fn deploy_projects_prepare_with(
         (Some(record), Some(live)) => Some(record.artifact_sha256 == live.sha256),
         _ => None,
     };
-    if let (Some(record), Some(false)) = (&record, live_matches_last_deploy) {
-        warnings.push(format!(
-            "project {project}: the live project no longer matches the last release this tool deployed ({})",
-            record.release
-        ));
-    }
     warnings.extend(tag_warnings(project, gateway_name, &tag_check));
     let (members, removed) = member_delta(artifact, live.as_ref());
     let (removed, removed_count) = capped(removed);
@@ -2396,6 +2441,7 @@ async fn deploy_projects_prepare_with(
         previous_release: record.as_ref().map(|r| r.release.clone()),
         recorded_sha256: record.map(|r| r.artifact_sha256),
         live_matches_last_deploy,
+        release_drift,
         allow_downgrade: input.allow_downgrade,
         allow_first_change: input.allow_first_change.clone(),
         warnings,
@@ -9484,6 +9530,7 @@ fn rollback_run_result(
         previous_release: None,
         recorded_sha256: None,
         live_matches_last_deploy: None,
+        release_drift: ReleaseDriftReport::not_checked("rollback_run", None),
         allow_downgrade: false,
         allow_first_change: None,
         warnings: Vec::new(),
@@ -11073,6 +11120,7 @@ pub(crate) fn sample_result() -> DeployProjectsResult {
         previous_release: None,
         recorded_sha256: None,
         live_matches_last_deploy: None,
+        release_drift: ReleaseDriftReport::not_checked("rollback_run", None),
         allow_downgrade: false,
         allow_first_change: None,
         warnings: Vec::new(),
