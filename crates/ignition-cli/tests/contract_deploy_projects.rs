@@ -346,17 +346,24 @@ async fn projects_check_first_deploy_change_refuses() {
     assert_only_gets(&methods(&server).await);
 }
 
+/// The fixture repo as a git checkout whose `v0.9.0` tag holds the project as
+/// it is now (script body `CODE_V1`), and a release record that names
+/// `v0.9.0`: the gateway last received that release, and `--repo` can read it.
+fn previous_release_in_repo(fx: &Fixture) {
+    git_ignore_runs(fx);
+    git_in(&fx.repo, &["add", "-A"]);
+    git_in(&fx.repo, &["commit", "-q", "-m", "v0.9.0"]);
+    git_in(&fx.repo, &["tag", "v0.9.0"]);
+    put_record(fx, "v0.9.0");
+}
+
 /// The gateway holds a script body neither the recorded release nor this one
 /// has: refused, naming the path and the flag; with the flag the check
 /// completes and lists it.
 #[tokio::test]
-async fn projects_check_live_drift_refuses() {
+async fn projects_check_release_drift_refuses() {
     let fx = fixture();
-    git_ignore_runs(&fx);
-    git_in(&fx.repo, &["add", "-A"]);
-    git_in(&fx.repo, &["commit", "-q", "-m", "v0.9.0"]);
-    git_in(&fx.repo, &["tag", "v0.9.0"]);
-    put_record(&fx, "v0.9.0");
+    previous_release_in_repo(&fx);
     let server = MockServer::start().await;
     mount_list(&server, &["CapApp"]).await;
     mount_find_found(&server).await;
@@ -396,6 +403,39 @@ async fn projects_check_live_drift_refuses() {
             "tags": [],
             "tags_count": 0,
             "allowed": "the hotfix is void"
+        })
+    );
+    assert_only_gets(&methods(&server).await);
+}
+
+/// The gateway still holds the previous release and this one changes the
+/// script: the previous release is read from its tag, the live project equals
+/// it, and nothing drifted. The deploy is a plain import.
+#[tokio::test]
+async fn projects_check_release_drift_reports_none() {
+    let fx = fixture();
+    previous_release_in_repo(&fx);
+    put(&fx.repo, "ignition/script-python/cap/code.py", CODE_V2);
+    let server = MockServer::start().await;
+    mount_list(&server, &["CapApp"]).await;
+    mount_find_found(&server).await;
+    mount_export(&server, export_zip(CODE_V1, true)).await;
+
+    let data = data_of(&run(&server, &check_args(&fx, "dev")));
+    assert_eq!(data["action"], "import");
+    assert_eq!(data["release_drift"]["status"], "none");
+    assert_eq!(data["release_drift"]["files_count"], 0);
+    assert_eq!(
+        data["release_drift"],
+        json!({
+            "status": "none",
+            "reason": null,
+            "previous_release": "v0.9.0",
+            "files": [],
+            "files_count": 0,
+            "tags": [],
+            "tags_count": 0,
+            "allowed": null
         })
     );
     assert_only_gets(&methods(&server).await);

@@ -2,8 +2,8 @@
 //!
 //! A live file or tag that equals the previous release or the new one is fine:
 //! the gateway holds the old release, or already holds the new one. One that
-//! equals neither was changed on the gateway after the previous deploy, and a
-//! deploy would overwrite that change. The rules:
+//! equals neither is content no release holds, and a deploy would overwrite
+//! it. The rules:
 //!
 //! - **Files.** A gateway-only file is drift. A file a release holds and the
 //!   gateway lacks is not.
@@ -294,8 +294,8 @@ impl DriftCheck<'_> {
                 };
                 warnings.push(format!(
                     "project {project}: the previous release {release} cannot be read from \
-                     --repo, so changes made on the gateway were not looked for \
-                     (--allow-release-drift: {reason})"
+                     --repo, so live files and tags that equal neither release were not \
+                     looked for (--allow-release-drift: {reason})"
                 ));
                 return Ok(ReleaseDriftReport {
                     allowed: Some(reason.to_string()),

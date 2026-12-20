@@ -2251,12 +2251,12 @@ impl CoreError {
                      of 1 to 500 characters to overwrite them; nothing was written"
                     .to_string(),
                 "release_drift_unverifiable" => "the release the gateway last received, named \
-                     above, cannot be read from the --repo checkout, so changes made on the \
-                     gateway cannot be told from it; when its tag is missing there, run git \
-                     fetch --tags in --repo and try again; when the tag is there, its files \
-                     are not a project this version can read; to deploy without the \
-                     comparison, rerun with --allow-release-drift and a reason of 1 to 500 \
-                     characters; nothing was written"
+                     above, cannot be read from the --repo checkout, so live files and tags \
+                     that equal neither release cannot be found; when its tag is missing \
+                     there, run git fetch --tags in --repo and try again; when the tag is \
+                     there, its files are not a project this version can read; to deploy \
+                     without the comparison, rerun with --allow-release-drift and a reason \
+                     of 1 to 500 characters; nothing was written"
                     .to_string(),
                 "tag_removal" => "the previous deploy of this project placed the tags named \
                      above and the repo no longer holds them; review them with --check, then \
