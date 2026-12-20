@@ -1681,7 +1681,8 @@ fn release_drift_line(
 ) -> String {
     use ignition_core::deploy::release_drift::DriftStatus;
     let drift = &result.release_drift;
-    match drift.status {
+    let reason = escape_control(drift.reason.as_deref().unwrap_or("unknown"));
+    let line = match drift.status {
         DriftStatus::None => "release drift: none".to_string(),
         DriftStatus::Found => format!(
             "release drift: {} file(s), {} tag(s) differ from {} and {}",
@@ -1690,10 +1691,13 @@ fn release_drift_line(
             escape_control(drift.previous_release.as_deref().unwrap_or("none")),
             escape_control(&result.release)
         ),
-        DriftStatus::NotChecked => format!(
-            "release drift: not checked ({})",
-            escape_control(drift.reason.as_deref().unwrap_or("unknown"))
-        ),
+        DriftStatus::NotChecked => return format!("release drift: not checked ({reason})"),
+    };
+    // Only the owned tags were compared; the git gates have the files.
+    if drift.reason.is_some() {
+        format!("{line} (project files: {reason})")
+    } else {
+        line
     }
 }
 
@@ -5275,6 +5279,12 @@ mod tests {
         result.release_drift.reason = None;
         result.release_drift.status = DriftStatus::None;
         assert_eq!(release_drift_line(&result), "release drift: none");
+        result.release_drift.reason = Some("git_managed".to_string());
+        assert_eq!(
+            release_drift_line(&result),
+            "release drift: none (project files: git_managed)"
+        );
+        result.release_drift.reason = None;
         result.release_drift.status = DriftStatus::Found;
         result.release_drift.previous_release = Some("v0\u{1b}[2J".to_string());
         result.release_drift.files_count = 2;

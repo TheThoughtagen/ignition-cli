@@ -187,8 +187,10 @@ pub enum DriftStatus {
 pub struct ReleaseDriftReport {
     /// What the check concluded.
     pub status: DriftStatus,
-    /// Why it was not made (`no_release_record`, `git_managed`, `rehearsal`,
-    /// `rollback_run`, `previous_release_unreadable`); null when it was.
+    /// With `not_checked`, why: `no_release_record`, `git_managed`,
+    /// `rehearsal`, `rollback_run` or `previous_release_unreadable`. With
+    /// `none` or `found`, `git_managed` when only the owned tags were compared
+    /// here, because the git gates compare the project files; otherwise null.
     pub reason: Option<String>,
     /// The release the gateway last received, as recorded; null without a
     /// record.
@@ -216,6 +218,7 @@ impl ReleaseDriftReport {
         }
     }
 
+    /// Nothing found; `status` and the lists are the caller's to change.
     fn none(previous_release: Option<&str>) -> Self {
         Self {
             status: DriftStatus::None,
@@ -248,6 +251,9 @@ pub struct DriftCheck<'a> {
     pub new_tags: &'a [NativeProvider],
     /// The tag record of each owned provider.
     pub tag_records: &'a BTreeMap<String, TagRecord>,
+    /// The git gates compared the live project files: only the owned tags are
+    /// compared here.
+    pub files_by_git: bool,
     /// The `--allow-release-drift` reason.
     pub allow: Option<&'a str>,
 }
@@ -264,10 +270,14 @@ impl DriftCheck<'_> {
     ) -> Result<ReleaseDriftReport, CoreError> {
         let project = &self.record.project;
         let release = self.record.release.as_str();
-        let files_need = self.files_need_previous();
-        let tags_need = self.tags_need_previous();
-        if !files_need && !tags_need {
-            return Ok(ReleaseDriftReport::none(Some(release)));
+        let none = ReleaseDriftReport {
+            reason: self.files_by_git.then(|| "git_managed".to_string()),
+            ..ReleaseDriftReport::none(Some(release))
+        };
+        let files_need = !self.files_by_git && self.files_need_previous();
+        let open_tags = self.tags_needing_previous();
+        if !files_need && open_tags.is_empty() {
+            return Ok(none);
         }
         let providers: Vec<String> = self.new_tags.iter().map(|p| p.name.clone()).collect();
         let previous = match read_release_tree(git, self.repo, release, &providers).await {
@@ -298,13 +308,12 @@ impl DriftCheck<'_> {
             Some(live) if files_need => drifted_files(live, &previous.digest, self.new),
             _ => Vec::new(),
         };
-        let tags = if tags_need {
-            drifted_tags(self.live_tags, &previous.providers, self.new_tags)
-        } else {
-            Vec::new()
-        };
+        let mut tags = drifted_tags(self.live_tags, &previous.providers, self.new_tags);
+        // A node only the previous release holds and no record lists is left
+        // alone by the deploy.
+        tags.retain(|tag| open_tags.contains(tag));
         if files.is_empty() && tags.is_empty() {
-            return Ok(ReleaseDriftReport::none(Some(release)));
+            return Ok(none);
         }
         let Some(reason) = self.allow else {
             let keys: Vec<String> = files
@@ -332,7 +341,7 @@ impl DriftCheck<'_> {
             tags,
             tags_count,
             allowed: Some(reason.to_string()),
-            ..ReleaseDriftReport::none(Some(release))
+            ..none
         })
     }
 
@@ -350,22 +359,28 @@ impl DriftCheck<'_> {
         })
     }
 
-    /// Whether a live tag could be drift: some live node the new release or
-    /// the provider's tag record lists differs from the new release's.
-    fn tags_need_previous(&self) -> bool {
-        self.live_tags.iter().any(|(provider, nodes)| {
+    /// The live tags that could be drift, as `<provider>/<path>`: those the
+    /// new release or the provider's tag record lists (what the deploy may
+    /// change or delete) that differ from the new release's.
+    fn tags_needing_previous(&self) -> BTreeSet<String> {
+        let mut open = BTreeSet::new();
+        for (provider, nodes) in self.live_tags {
             let new = self.new_tags.iter().find(|p| &p.name == provider);
             let recorded: BTreeSet<&str> = self
                 .tag_records
                 .get(provider)
                 .map(|r| r.nodes.iter().map(String::as_str).collect())
                 .unwrap_or_default();
-            nodes.iter().any(|(path, live)| {
+            for (path, live) in nodes {
                 let node = new.and_then(|p| p.nodes.get(path));
-                (node.is_some() || recorded.contains(path.as_str()))
+                if (node.is_some() || recorded.contains(path.as_str()))
                     && !node_matches(node, live, path)
-            })
-        })
+                {
+                    open.insert(format!("{provider}/{path}"));
+                }
+            }
+        }
+        open
     }
 }
 

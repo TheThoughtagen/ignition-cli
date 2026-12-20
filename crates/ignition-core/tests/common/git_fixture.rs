@@ -146,8 +146,8 @@ pub fn put(root: &Path, rel: &str, body: &str) {
 
 /// Commit exactly `files` and tag the commit `tag` (moved when it exists) in the checkout `repo`,
 /// made a git repository when it is none. The files are committed from a temp
-/// dir, so the checkout's own work tree (the release being deployed) stays as
-/// it is.
+/// dir onto no branch, so the checkout's own work tree, HEAD and index (the
+/// release being deployed) stay as they are.
 pub fn tag_tree<'a>(repo: &Path, tag: &str, files: impl IntoIterator<Item = (&'a str, &'a [u8])>) {
     if !repo.join(".git").exists() {
         git(repo, &["init", "-q", "-b", "main"]);
@@ -162,14 +162,27 @@ pub fn tag_tree<'a>(repo: &Path, tag: &str, files: impl IntoIterator<Item = (&'a
     }
     let git_dir = format!("--git-dir={}", repo.join(".git").display());
     let work_tree = format!("--work-tree={}", tree.path().display());
+    // An index of its own and a commit on no branch: the checkout's HEAD and
+    // index stay at the release.
+    let index = tempfile::tempdir().expect("tempdir");
     let at = |args: &[&str]| {
-        let mut all = vec![git_dir.as_str(), work_tree.as_str()];
-        all.extend(args);
-        git(tree.path(), &all);
+        let out = git_command(tree.path())
+            .env("GIT_INDEX_FILE", index.path().join("index"))
+            .args([&git_dir, &work_tree])
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
     };
     at(&["add", "-A"]);
-    at(&["commit", "-q", "--allow-empty", "-m", tag]);
-    at(&["tag", "-f", tag]);
+    let files = at(&["write-tree"]);
+    let commit = at(&["commit-tree", &files, "-m", tag]);
+    at(&["tag", "-f", tag, &commit]);
 }
 
 /// The native files of the live tag tree `tree`, for [`tag_tree`]: the release

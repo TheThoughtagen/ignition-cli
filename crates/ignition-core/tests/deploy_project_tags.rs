@@ -1393,6 +1393,38 @@ async fn release_drift_covers_a_removed_tag_and_not_a_foreign_one() {
     assert_eq!(result.release_drift.status, DriftStatus::None);
 }
 
+/// A live tag only the previous release holds, which the provider's record
+/// does not list, is left alone by the deploy: it is no drift, also when
+/// another tag made the check read that release.
+#[tokio::test]
+async fn release_drift_leaves_an_unrecorded_previous_only_tag_alone() {
+    let gone = |item: &str| {
+        let mut node = opc(item, 1);
+        node["name"] = json!("Gone");
+        node
+    };
+    let (repo, gateway) = level_release(opc("ns=1;s=old", 1)).await;
+    repo.previous_release(&provider_files(
+        &live_line1(json!([opc("ns=1;s=old", 1), gone("ns=1;s=gone")])),
+        PROVIDER,
+    ));
+    let live = |level: &str| live_line1(json!([opc(level, 1), gone("ns=1;s=gone-edited")]));
+
+    gateway.set_tag_tree(PROVIDER, live("ns=1;s=old"));
+    let result = check(&repo, &gateway).await;
+    assert_eq!(result.release_drift.status, DriftStatus::None);
+
+    gateway.set_tag_tree(PROVIDER, live("ns=1;s=edited"));
+    let err = plan(&repo, &gateway).await.expect_err("drift refuses");
+    match &err {
+        CoreError::DestructiveChangeRefused { gate, keys, .. } => {
+            assert_eq!(gate, "release_drift");
+            assert_eq!(keys, &["tag:PlantA/Line1/Level"]);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 /// TAGDEP-11: with no record (the first deploy of the provider, adoption)
 /// nothing is removed; an added node is a first change, refused without
 /// `--allow-first-change`; a provider whose nodes all compare equal plans

@@ -30,11 +30,14 @@
 //! artifact plans `record` (only the record is written, K14), or `skip` when
 //! the record already names this release. Over a record, a live file or tag
 //! that equals neither the recorded release (read from its git tag in
-//! `--repo`) nor this one was changed on the gateway: it refuses
+//! `--repo`) nor this one refuses
 //! `destructive_change_refused` gate `release_drift`, or gate
 //! `release_drift_unverifiable` when that release cannot be read, unless
 //! `--allow-release-drift <REASON>` ([`crate::deploy::release_drift`]). A
-//! project the git module manages has its own gates instead. When an
+//! project the git module manages keeps its own gates for the project files
+//! (the dirty gate compares them with the gateway repo's HEAD), and only its
+//! owned tags are compared here. A partial repo being adopted has no HEAD to
+//! compare with, so its files are compared here too. When an
 //! unfinished run's host journal is there, the refusal is
 //! `deploy_journal_present`, which names the command that undoes the run.
 //!
@@ -2281,13 +2284,19 @@ async fn deploy_projects_prepare_with(
         Some(plan) => plan_owned_groups(loaded, surfaces, plan, &tag_records, &tag_live).await?,
         None => Vec::new(),
     };
-    // Live files and tags neither release holds (changed on the gateway after
-    // the last deploy), in `--check` too and before any write.
+    // Live files and owned tags that equal neither the last release nor this
+    // one, in `--check` too and before any write.
     let recorded_release = record.as_ref().map(|r| r.release.as_str());
+    // A node's git gates compared the live project files with its HEAD. They
+    // did not for an adopted repo, which holds no commit (D-13), and they
+    // never compare tags.
+    let files_by_git = [&prepared_git, &backup_git]
+        .into_iter()
+        .flatten()
+        .any(|prepared| prepared.gates.is_some());
     let release_drift = if mode == git::GitMode::Report {
         ReleaseDriftReport::not_checked("rehearsal", recorded_release)
-    } else if prepared_git.is_some() || backup_git.is_some() {
-        // The git gates compare the live project with the gateway's own repo.
+    } else if files_by_git && loaded.owned_tags.is_empty() {
         ReleaseDriftReport::not_checked("git_managed", recorded_release)
     } else if let Some(record) = &record {
         DriftCheck {
@@ -2298,6 +2307,7 @@ async fn deploy_projects_prepare_with(
             live_tags: &tag_live,
             new_tags: &loaded.owned_tags,
             tag_records: &tag_records,
+            files_by_git,
             allow: input.allow_release_drift.as_deref(),
         }
         .run(&surfaces.host.host_git(), &mut warnings)
@@ -4438,6 +4448,7 @@ async fn execute(
             "live_sha256": plan.live_sha256,
             "allow_downgrade": input.allow_downgrade,
             "allow_first_change": input.allow_first_change,
+            "allow_release_drift": input.allow_release_drift,
             // Phase 27 (D-05): the operator's reason, as data; null without
             // the override.
             "discard_gateway_changes": input.discard_gateway_changes,

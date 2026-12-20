@@ -2246,10 +2246,9 @@ impl CoreError {
                      what the gateway runs first, or rerun with --allow-first-change and a reason"
                     .to_string(),
                 "release_drift" => "the live files and tags named above equal neither the \
-                     release the gateway last received nor this one, so they were changed on \
-                     the gateway after that deploy; put those changes into the release, or \
-                     rerun with --allow-release-drift and a reason of 1 to 500 characters to \
-                     overwrite them; nothing was written"
+                     release the gateway last received nor this one; put what the gateway \
+                     holds into the release, or rerun with --allow-release-drift and a reason \
+                     of 1 to 500 characters to overwrite them; nothing was written"
                     .to_string(),
                 "release_drift_unverifiable" => "the release the gateway last received, named \
                      above, cannot be read from the --repo checkout, so changes made on the \
@@ -5054,6 +5053,8 @@ mod tests {
                 "{hint}"
             );
             assert!(!hint.contains("ign "), "{hint}");
+            // A provider first owned now may differ from before any deploy.
+            assert!(!hint.contains("after that deploy"), "{hint}");
         }
         // 26-20 (D-02): `tag_removal` passes with `--allow-destructive` on
         // `deploy projects`, and its hint names the review and the route.

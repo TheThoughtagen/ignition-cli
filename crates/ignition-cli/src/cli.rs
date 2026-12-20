@@ -1024,12 +1024,11 @@ pub enum DeployCommand {
         #[arg(long, value_name = "REASON")]
         allow_first_change: Option<String>,
         /// Let the deploy overwrite live files and owned tags that equal
-        /// neither the release the gateway last received nor this one
-        /// (changed on the gateway after that deploy), with a reason of 1 to
-        /// 500 characters. It also lets the deploy go on when that release's
-        /// tag cannot be read from `--repo`. `--check` with the flag lists
-        /// them as `data.release_drift`. Without it both are refused
-        /// (`destructive_change_refused`, exit 2)
+        /// neither the release the gateway last received nor this one, with a
+        /// reason of 1 to 500 characters. It also lets the deploy go on when
+        /// that release's tag cannot be read from `--repo`. `--check` with the
+        /// flag lists them as `data.release_drift`. Without it both are
+        /// refused (`destructive_change_refused`, exit 2)
         #[arg(long, value_name = "REASON")]
         allow_release_drift: Option<String>,
         /// Let the deploy overwrite gateway repo work that is uncommitted,

@@ -1057,6 +1057,35 @@ async fn release_drift_allowed_with_a_reason() {
     );
 }
 
+/// An applied run keeps the reason in `run.json` beside the other override
+/// reasons; a run without the flag holds null.
+#[tokio::test]
+async fn release_drift_reason_is_recorded_in_run_json() {
+    for (live, reason) in [
+        (edited_live(), Some("hotfix kept")),
+        (differing_live(), None),
+    ] {
+        let (repo, mut input) = two_releases();
+        input.allow_release_drift = reason.map(str::to_string);
+        let gateway = live_project(&live);
+        let (loaded, prepared) = plan(&repo, &gateway, &input).await;
+        let result = run(&repo, &gateway, &input, &loaded, prepared, None)
+            .await
+            .expect("the run completes");
+        assert_eq!(result.outcome, ProjectOutcome::Imported);
+        let dir = repo
+            .repo
+            .join(result.run_dir.as_deref().expect("a run dir"));
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("run.json")).expect("run.json"))
+                .expect("json");
+        assert_eq!(
+            saved.get("allow_release_drift"),
+            Some(&serde_json::json!(reason))
+        );
+    }
+}
+
 /// The override's reason has the bounds of the other override flags.
 #[test]
 fn release_drift_reason_bounds() {
