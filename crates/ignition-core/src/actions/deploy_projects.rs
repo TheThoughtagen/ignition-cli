@@ -2287,13 +2287,13 @@ async fn deploy_projects_prepare_with(
     // Live files and owned tags that equal neither the last release nor this
     // one, in `--check` too and before any write.
     let recorded_release = record.as_ref().map(|r| r.release.as_str());
-    // A node's git gates compared the live project files with its HEAD. They
-    // did not for an adopted repo, which holds no commit (D-13), and they
-    // never compare tags.
-    let files_by_git = [&prepared_git, &backup_git]
-        .into_iter()
-        .flatten()
-        .any(|prepared| prepared.gates.is_some());
+    // The master's git gates compared the live project files with its HEAD.
+    // They did not for an adopted repo, which holds no commit (D-13), and
+    // they never compare tags. The import writes the master's files, so a
+    // backup's gates never stand in for them.
+    let files_by_git = prepared_git
+        .as_ref()
+        .is_some_and(|prepared| prepared.gates.is_some());
     let release_drift = if mode == git::GitMode::Report {
         ReleaseDriftReport::not_checked("rehearsal", recorded_release)
     } else if files_by_git && loaded.owned_tags.is_empty() {

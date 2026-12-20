@@ -2600,6 +2600,27 @@ mod published {
         );
     }
 
+    /// The import writes the master's project files, so only the master's
+    /// git gates can stand in for comparing them. A pair whose master holds no
+    /// `.git` and whose backup is managed gets its files compared here: the
+    /// backup's gates, passed with `--discard-gateway-changes`, do not excuse
+    /// them.
+    #[tokio::test]
+    async fn release_drift_compares_the_files_when_only_the_backup_is_managed() {
+        let mut rig = pair();
+        rig.discard = Some(REASON.to_string());
+        std::fs::remove_dir_all(rig.f.git_dir()).expect("the master holds no .git");
+        put_release_record(&rig, "v1.0.0");
+        rig.f
+            .live_change(VIEW_MEMBER, "{\"root\":{\"live\":true}}\n");
+        rig.sync_live();
+        let err = refusal(rig.check().await);
+        assert_eq!(
+            gate_of(&err),
+            ("release_drift", &[VIEW_MEMBER.to_string()][..], 1)
+        );
+    }
+
     #[tokio::test]
     async fn no_git_unchanged() {
         let rig = Rig::new();
