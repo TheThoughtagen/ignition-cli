@@ -2306,7 +2306,7 @@ async fn deploy_projects_prepare_with(
             new: artifact,
             live_tags: &tag_live,
             new_tags: &loaded.owned_tags,
-            tag_records: &tag_records,
+            tag_plan: tag_plan.as_ref(),
             files_by_git,
             allow: input.allow_release_drift.as_deref(),
         }

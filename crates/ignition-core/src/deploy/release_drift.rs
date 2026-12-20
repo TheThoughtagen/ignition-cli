@@ -30,7 +30,7 @@ use super::native_tags::{NativeNode, NativeProvider, TAGS_DIR, encode_fs_name, r
 use super::project_artifact::{CanonicalDigest, build_artifact};
 use super::projects::ReleaseRecord;
 use super::tag_canon::config_diff;
-use super::tag_record::TagRecord;
+use super::tag_plan::TagPlan;
 use crate::actions::deploy_projects::capped;
 use crate::error::CoreError;
 
@@ -241,8 +241,9 @@ pub struct DriftCheck<'a> {
     pub live_tags: &'a BTreeMap<String, BTreeMap<String, Value>>,
     /// The new release's owned providers.
     pub new_tags: &'a [NativeProvider],
-    /// The tag record of each owned provider.
-    pub tag_records: &'a BTreeMap<String, TagRecord>,
+    /// The deploy's plan of the owned providers; `None` when the project
+    /// owns none.
+    pub tag_plan: Option<&'a TagPlan>,
     /// The git gates compared the live project files: only the owned tags are
     /// compared here.
     pub files_by_git: bool,
@@ -301,8 +302,8 @@ impl DriftCheck<'_> {
             _ => Vec::new(),
         };
         let mut tags = drifted_tags(self.live_tags, &previous.providers, self.new_tags);
-        // A node only the previous release holds and no record lists is left
-        // alone by the deploy.
+        // A node the plan neither changes nor removes is left alone by the
+        // deploy.
         tags.retain(|tag| open_tags.contains(tag));
         if files.is_empty() && tags.is_empty() {
             return Ok(none);
@@ -352,27 +353,21 @@ impl DriftCheck<'_> {
     }
 
     /// The live tags that could be drift, as `<provider>/<path>`: those the
-    /// new release or the provider's tag record lists (what the deploy may
-    /// change or delete) that differ from the new release's.
+    /// plan changes or removes. A node the plan leaves alone (equal to the new
+    /// release, or held by a live node below it that stays) is never drift.
     fn tags_needing_previous(&self) -> BTreeSet<String> {
-        let mut open = BTreeSet::new();
-        for (provider, nodes) in self.live_tags {
-            let new = self.new_tags.iter().find(|p| &p.name == provider);
-            let recorded: BTreeSet<&str> = self
-                .tag_records
-                .get(provider)
-                .map(|r| r.nodes.iter().map(String::as_str).collect())
-                .unwrap_or_default();
-            for (path, live) in nodes {
-                let node = new.and_then(|p| p.nodes.get(path));
-                if (node.is_some() || recorded.contains(path.as_str()))
-                    && !node_matches(node, live, path)
-                {
-                    open.insert(format!("{provider}/{path}"));
-                }
-            }
-        }
-        open
+        let Some(plan) = self.tag_plan else {
+            return BTreeSet::new();
+        };
+        plan.providers
+            .iter()
+            .flat_map(|p| {
+                let changed = p.changed.iter().map(|c| c.path.as_str());
+                changed
+                    .chain(p.removed.iter().map(String::as_str))
+                    .map(move |path| format!("{}/{path}", p.provider))
+            })
+            .collect()
     }
 }
 

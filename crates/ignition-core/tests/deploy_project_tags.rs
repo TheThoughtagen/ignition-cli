@@ -1425,6 +1425,40 @@ async fn release_drift_leaves_an_unrecorded_previous_only_tag_alone() {
     }
 }
 
+/// A recorded folder the new release drops is held, not removed, while a
+/// live node below it stays: the deploy leaves it as it is, so a live edit
+/// to it that equals neither release is no drift.
+#[tokio::test]
+async fn release_drift_leaves_a_held_node_alone() {
+    let repo = checkout(&[PROVIDER]);
+    repo.tag("Line1/Keep", KEEP);
+    let gateway = importing(&repo, FakeProjects::new()).await;
+    // v0.9.0 placed `Line1/Old/Inner`; the record lists `Line1/Old`, not
+    // `Inner`, so `Inner` stays and holds its folder.
+    repo.previous_release(&provider_files(
+        &live_line1(json!([
+            keep_live("Keep"),
+            {"name":"Old","tagType":"Folder","tags":[keep_live("Inner")]}
+        ])),
+        PROVIDER,
+    ));
+    repo.tag_record(PROJECT, &["Line1", "Line1/Keep", "Line1/Old"]);
+    gateway.set_tag_tree(
+        PROVIDER,
+        live_line1(json!([
+            keep_live("Keep"),
+            {"name":"Old","tagType":"Folder","documentation":"edited live",
+             "tags":[keep_live("Inner")]}
+        ])),
+    );
+
+    let result = check(&repo, &gateway).await;
+    let tags = result.tags.as_ref().expect("data.tags");
+    assert_eq!(tags.removed_count, 0, "held");
+    assert_eq!(result.release_drift.status, DriftStatus::None);
+    assert_eq!(result.release_drift.tags_count, 0);
+}
+
 /// TAGDEP-11: with no record (the first deploy of the provider, adoption)
 /// nothing is removed; an added node is a first change, refused without
 /// `--allow-first-change`; a provider whose nodes all compare equal plans
