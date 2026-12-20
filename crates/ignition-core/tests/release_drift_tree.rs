@@ -24,13 +24,7 @@ fn atomic(item_path: &str) -> String {
 /// A checkout on `main` holding a one-view project, not yet committed.
 fn repo_with_v1_project(dir: &Path) {
     git(dir, &["init", "-q", "-b", "main"]);
-    put(dir, "project.json", "{\"title\":\"RelApp\"}\n");
-    put(dir, VIEW, "{\"root\":{\"v\":1}}\n");
-    put(
-        dir,
-        VIEW_RES,
-        "{\"scope\":\"G\",\"files\":[\"view.json\"]}\n",
-    );
+    repo_with_v1_project_files(dir);
 }
 
 fn commit_all(dir: &Path, message: &str) {
@@ -143,4 +137,67 @@ async fn a_legacy_layout_provider_is_an_error_not_empty() {
         .expect_err("a legacy provider is not an absent one");
 
     assert!(matches!(err, CoreError::DeployTreeInvalid(_)), "{err}");
+}
+
+/// `--repo` may be a subdirectory of the git repository (a CI `repo-dir`):
+/// the release is read from that subdirectory at the tag, never from the
+/// repository root.
+#[tokio::test]
+async fn reads_a_checkout_in_a_subdirectory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    put(root, "README.md", "the repository root holds no project\n");
+    let repo = root.join("apps").join("rel app");
+    repo_with_v1_project_files(&repo);
+    put(&repo, "tags/P/T1.json", &atomic("ns=1;s=a"));
+    commit_all(root, "v1");
+    git(root, &["tag", "v1.0.0"]);
+    let v1_digest = build_artifact(&repo).expect("v1 artifact").digest;
+    let v1_provider = read_provider(&repo, "P").expect("v1 provider");
+
+    put(&repo, VIEW, "{\"root\":{\"v\":2}}\n");
+    commit_all(root, "v2");
+
+    let read = read_release_tree(&HostGit::new(), &repo, "v1.0.0", &["P".to_string()])
+        .await
+        .expect("read");
+
+    let TreeRead::Read(tree) = read else {
+        panic!("the tag exists: {read:?}");
+    };
+    assert_eq!(tree.digest.members, v1_digest.members);
+    assert_eq!(tree.providers, [v1_provider]);
+}
+
+/// A tag from before the project moved into the subdirectory holds nothing
+/// there: no project, never an empty one.
+#[tokio::test]
+async fn a_tag_without_the_subdirectory_is_no_project() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    put(root, "README.md", "nothing yet\n");
+    commit_all(root, "v1");
+    git(root, &["tag", "v1.0.0"]);
+    let repo = root.join("app");
+    repo_with_v1_project_files(&repo);
+    commit_all(root, "v2");
+
+    let err = read_release_tree(&HostGit::new(), &repo, "v1.0.0", &[])
+        .await
+        .expect_err("no project at the path");
+
+    assert!(matches!(err, CoreError::DeployTreeInvalid(_)), "{err}");
+}
+
+/// The files of [`repo_with_v1_project`], without a `git init`.
+fn repo_with_v1_project_files(dir: &Path) {
+    put(dir, "project.json", "{\"title\":\"RelApp\"}\n");
+    put(dir, VIEW, "{\"root\":{\"v\":1}}\n");
+    put(
+        dir,
+        VIEW_RES,
+        "{\"scope\":\"G\",\"files\":[\"view.json\"]}\n",
+    );
 }

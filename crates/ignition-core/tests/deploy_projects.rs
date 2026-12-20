@@ -1216,6 +1216,39 @@ async fn release_drift_needs_no_git_when_live_is_the_recorded_release() {
     );
 }
 
+/// `--repo` is a subdirectory of the git repository (a CI `repo-dir`): the
+/// previous release is read from that subdirectory at its tag.
+#[tokio::test]
+async fn release_drift_reads_a_repo_in_a_subdirectory() {
+    let repo = checkout(&base_members());
+    let root = repo.repo.parent().expect("the scratch dir").to_path_buf();
+    let previous = differing_live();
+    let files: Vec<(String, &[u8])> = previous
+        .iter()
+        .map(|(rel, bytes)| (format!("repo/{rel}"), bytes.as_slice()))
+        .collect();
+    tag_tree(
+        &root,
+        "v1.0.0",
+        files.iter().map(|(rel, bytes)| (rel.as_str(), *bytes)),
+    );
+    assert!(
+        !repo.repo.join(".git").exists(),
+        "the git root is above --repo"
+    );
+    // Another digest than the live one: the comparison reads the tag.
+    put_record(&repo, "v1.0.0", &"b".repeat(64));
+    let mut input = repo.input();
+    input.release = "v1.1.0".to_string();
+
+    let result = prepare_with(&repo, &live_project(&previous), &input)
+        .await
+        .expect("live is v1.0.0");
+    assert_eq!(result.action, ProjectAction::Import);
+    assert_eq!(result.release_drift.status, DriftStatus::None);
+    assert_eq!(result.release_drift.reason, None);
+}
+
 /// The gateway holds what the record says it received: no warning.
 #[tokio::test]
 async fn live_matching_the_record_is_silent() {

@@ -109,10 +109,13 @@ pub enum TreeRead {
 /// Read the project files and `providers` of the commit `tag` names in the
 /// checkout `repo`.
 ///
-/// The tree is materialised into a temp dir from git's objects, so the
-/// checkout's HEAD, index and work tree are untouched. A provider the tag has
-/// no `tags/<P>/` directory for is empty: the release may predate it. Any
-/// other failure, a legacy single-file provider included, is returned.
+/// `repo` may be a subdirectory of its git repository (a CI `repo-dir`):
+/// only the tag's tree at that path is read. It is materialised into a temp
+/// dir from git's objects, so the checkout's HEAD, index and work tree are
+/// untouched. A tag that holds no directory at that path holds no project
+/// (`deploy_tree_invalid`). A provider the tag has no `tags/<P>/` directory
+/// for is empty: the release may predate it. Any other failure, a legacy
+/// single-file provider included, is returned.
 pub async fn read_release_tree(
     git: &HostGit,
     repo: &Path,
@@ -125,8 +128,15 @@ pub async fn read_release_tree(
     let dir = tempfile::tempdir()
         .map_err(|e| host_failure(format!("a private temp dir could not be made: {e}")))?;
     let tree = dir.path().join("tree");
-    git.materialize(&GitDir::Checkout(repo.to_path_buf()), &commit, &tree)
-        .await?;
+    match git.checkout_tree(repo, &commit).await? {
+        Some(id) => {
+            git.materialize(&GitDir::Checkout(repo.to_path_buf()), &id, &tree)
+                .await?;
+        }
+        // Nothing at the path: the empty tree below is no project.
+        None => std::fs::create_dir_all(&tree)
+            .map_err(|e| host_failure(format!("the tree dir could not be made: {e}")))?,
+    }
     let digest = build_artifact(&tree)?.digest;
     let providers = providers
         .iter()
