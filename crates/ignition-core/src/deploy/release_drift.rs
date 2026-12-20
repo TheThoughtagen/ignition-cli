@@ -11,16 +11,21 @@
 //!   not drift. A tag a release holds is compared in configuration only
 //!   ([`diff_properties`]), so a runtime value never counts.
 //!
-//! Every result names paths, never content. Pure: digests and nodes in, paths
-//! out.
+//! Every result names paths, never content. The comparisons are pure: digests
+//! and nodes in, paths out. [`read_release_tree`] is the one function here that
+//! reads git: it gets the previous release's digest and nodes out of the
+//! operator's checkout.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde_json::Value;
 
-use super::native_tags::{NativeNode, NativeProvider};
-use super::project_artifact::CanonicalDigest;
+use super::git_remote::{GitDir, HostGit, host_failure};
+use super::native_tags::{NativeNode, NativeProvider, TAGS_DIR, encode_fs_name, read_provider};
+use super::project_artifact::{CanonicalDigest, build_artifact};
 use super::tag_canon::{CanonOpts, diff_properties, in_types};
+use crate::error::CoreError;
 
 /// The live member keys whose content equals neither release's, byte-sorted.
 pub fn drifted_files(
@@ -81,6 +86,81 @@ pub fn node_matches(release: Option<&NativeNode>, live: &Value, path: &str) -> b
         exports: false,
     };
     diff_properties(&node.json, live, path, opts).is_empty()
+}
+
+/// A release as its git tag holds it.
+#[derive(Debug, Clone)]
+pub struct ReleaseTree {
+    /// The release tag.
+    pub release: String,
+    /// The canonical digest of the project files at the tag.
+    pub digest: CanonicalDigest,
+    /// The owned providers at the tag, in the order asked for.
+    pub providers: Vec<NativeProvider>,
+}
+
+/// What reading a release's tag found.
+#[derive(Debug, Clone)]
+pub enum TreeRead {
+    /// The tag's files and providers.
+    Read(ReleaseTree),
+    /// The checkout has no such tag.
+    TagMissing,
+}
+
+/// Read the project files and `providers` of the commit `tag` names in the
+/// checkout `repo`.
+///
+/// The tree is materialised into a temp dir from git's objects, so the
+/// checkout's HEAD, index and work tree are untouched. A provider the tag has
+/// no `tags/<P>/` directory for is empty: the release may predate it. Any
+/// other failure, a legacy single-file provider included, is returned.
+pub async fn read_release_tree(
+    git: &HostGit,
+    repo: &Path,
+    tag: &str,
+    providers: &[String],
+) -> Result<TreeRead, CoreError> {
+    let Some(commit) = git.release_commit(repo, tag).await? else {
+        return Ok(TreeRead::TagMissing);
+    };
+    let dir = tempfile::tempdir()
+        .map_err(|e| host_failure(format!("a private temp dir could not be made: {e}")))?;
+    let tree = dir.path().join("tree");
+    git.materialize(&GitDir::Checkout(repo.to_path_buf()), &commit, &tree)
+        .await?;
+    let digest = build_artifact(&tree)?.digest;
+    let providers = providers
+        .iter()
+        .map(|name| {
+            if provider_absent(&tree, name) {
+                Ok(NativeProvider {
+                    name: name.clone(),
+                    nodes: BTreeMap::new(),
+                    groups: None,
+                })
+            } else {
+                read_provider(&tree, name)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(TreeRead::Read(ReleaseTree {
+        release: tag.to_string(),
+        digest,
+        providers,
+    }))
+}
+
+/// Whether `tree` holds nothing of provider `name`: neither `tags/<name>` nor
+/// the legacy `tags/<name>.json`. A legacy file is left to [`read_provider`],
+/// which refuses it.
+fn provider_absent(tree: &Path, name: &str) -> bool {
+    let missing = |rel: String| {
+        std::fs::symlink_metadata(tree.join(rel))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    missing(format!("{TAGS_DIR}/{name}"))
+        && missing(format!("{TAGS_DIR}/{}.json", encode_fs_name(name)))
 }
 
 #[cfg(test)]
