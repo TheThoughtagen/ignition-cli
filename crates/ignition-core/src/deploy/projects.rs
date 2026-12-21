@@ -494,9 +494,12 @@ const RECORD_FIELDS: [&str; 7] = [
 
 /// What the last `ign` deploy of one project on one gateway left on the host
 /// (`ign-deploy/<gateway>/projects/<project>/release.json`, V5). Later runners
-/// read it for the downgrade gate (D-03), the first-deploy gate (D-12) and the
-/// live-drift warning (K13), so it is parsed as strictly as the ledger: a
-/// record that cannot be trusted refuses, it is never read as absent.
+/// read it for the downgrade gate (D-03), the first-deploy gate (D-12),
+/// `live_matches_last_deploy` (K13) and the release drift check, which reads
+/// the release it names from its git tag
+/// ([`super::release_drift::DriftCheck`]), so it is parsed as strictly as the
+/// ledger: a record that cannot be trusted refuses, it is never read as
+/// absent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseRecord {

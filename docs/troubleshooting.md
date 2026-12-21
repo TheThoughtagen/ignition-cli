@@ -23,9 +23,9 @@ The CLI requires its own route bundle for runtime tags, alarms, and history. Rea
 
 ## `deploy projects` refuses `release_drift`
 
-The check found live project files or owned tags that equal neither the release the gateway last received nor the release you are deploying. The deploy would overwrite them. The message lists the files by path and the tags as `tag:<provider>/<path>`. Nothing was written.
+The check found live project files or owned tags that equal neither the release the gateway last received nor the release you are deploying. The deploy would overwrite them. The message lists the first 10 entries, files by path and tags as `tag:<provider>/<path>`, then says how many more there are. Nothing was written.
 
-The gateway holds content that no release holds, for example a Designer edit that never reached the repo. A file or tag that equals either release is fine, and tag values are ignored.
+The gateway holds content that no release holds, for example a Designer edit that never reached the repo. A file or tag that equals either release is fine. A tag's runtime value is ignored, but below `_types_/` a UDT definition's member value is the type's default, so a change to it counts as drift.
 
 Do one of these:
 
@@ -36,7 +36,7 @@ Do one of these:
 
 ## `deploy projects` refuses `release_drift_unverifiable`
 
-The deploy cannot look for live content that no release holds, because the release the gateway last received cannot be read from `--repo`. The message names its tag. Either the tag is not in `--repo`, or the files at that tag are not a project this version can read, for example the tag has no root `project.json`.
+The deploy cannot look for live content that no release holds, because the release the gateway last received cannot be read from `--repo`. The message names its tag. Either the tag is not in `--repo`, or the files at that tag are not a project this version can read, for example the tag has no `project.json` at `--repo`'s path. When `--repo` is a subdirectory of its git repository, the tag is read at that same path.
 
 - Fetch the tags: run `git fetch --tags` in `--repo` and try again. In GitHub Actions, check out with `fetch-depth: 0`. The `ign` composite actions already do.
 - If the tag cannot be fetched, or it is there and its files are not a project, deploy without the comparison: rerun with `--allow-release-drift <REASON>`. `data.release_drift.status` is then `not_checked` with the reason `previous_release_unreadable`.

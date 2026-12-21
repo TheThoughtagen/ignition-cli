@@ -4864,17 +4864,21 @@ the previous release (the one the record names) or the release being deployed
 is fine: the gateway holds the old release, or already holds the new one. One
 that equals neither is drift, and a deploy would overwrite it. The check
 refuses `destructive_change_refused` (exit 2) with gate `release_drift`, in
-`--check` too and before any write. The message names each file by its path
-and each tag as `tag:<provider>/<path>`.
+`--check` too and before any write. The message lists the first 10 by path,
+each tag as `tag:<provider>/<path>`, then `and <n> more`; the full lists are
+in `data.release_drift` when the flag passes the gate.
 
 - **Files.** A file is compared by its content in the artifact's canonical
   form, so the fields the gateway rewrites on import never count. A file only
   the gateway has is drift. A file a release holds and the gateway lacks is
   not.
-- **Tags.** A tag is compared by its configuration only. Tag values are
-  ignored. Only tags the deploy may change or delete are compared: those this
-  release holds and those the provider's tag record lists. Any other live tag
-  belongs to someone else.
+- **Tags.** A tag is compared by its configuration only, as the deploy plan
+  compares it. A tag's runtime value is ignored, but below `_types_/` a UDT
+  definition's member `value` is the type's default, which is configuration:
+  a change to it counts. Only tags the deploy changes or deletes are compared:
+  those the plan lists as changed or removed. A live tag the plan leaves
+  alone, such as a recorded folder still holding a live tag the deploy keeps,
+  is not drift, and any other live tag belongs to someone else.
 - **Passing it.** Put what the gateway holds into the release, or give a
   reason: `--allow-release-drift <REASON>`, 1 to 500 characters. The deploy
   then overwrites those files and tags. The reason is in
@@ -4882,30 +4886,42 @@ and each tag as `tag:<provider>/<path>`.
 - **The previous release's tag must be in `--repo`.** The previous release is
   read from its git tag in `--repo`, so `--repo` must hold that tag: run
   `git fetch --tags`, or use `fetch-depth: 0` with `actions/checkout` (both
-  composite actions already do). It is read only when it can change the
-  answer: not when the live project equals this release or the digest the
-  record holds, and not when every live tag the deploy may change equals this
-  release. When the tag is not in `--repo`, or its files are not a project
-  this version can read, the check refuses with gate
+  composite actions already do). A `--repo` below the top of its git
+  repository (a `repo-dir`) is read at the same path in the tag. The previous
+  release is read only when it can change the answer: when some live project
+  file differs from this release and the live project is not the digest the
+  record holds, or when the deploy changes or deletes an owned tag. When the
+  tag is not in `--repo`, or its files are not a project this version can read
+  (nothing at `--repo`'s path in the tag included), the check refuses with
+  gate
   `release_drift_unverifiable` and the tag as the key. The same flag passes it,
   and the deploy then goes on without the comparison. A `--repo` that is no git
   checkout, or a git that fails, refuses `deploy_preflight_failed`, which the
   flag does not pass.
+- **A tag that is not what was deployed.** When the tag is read and its
+  project digest is not the `artifact_sha256` the release record holds, the
+  tag was moved or rebuilt since that deploy. That is a warning naming the tag
+  and both digests, and `data.release_drift.previous_release_digest_mismatch`
+  is `true`. The comparison still uses the tag.
 - **Git-managed projects.** For a project the git module manages, the git
   gates compare the project files with the gateway repository (see
   [Projects the git module manages](#projects-the-git-module-manages)), and
-  this check compares only the owned tags. A partial repo being adopted has no
-  commit to compare with, so its files are compared here too.
+  this check compares only the owned tags. Only the master's gates count,
+  because the import writes the master's files. A partial repo being adopted
+  has no commit to compare with, so its files are compared here too, and so
+  are the files when only the backup holds a managed repository.
 - **An unfinished run.** When an earlier tag-owning run left its journal on the
   host, the refusal is `deploy_journal_present` instead, which names the
   command that undoes that run. It left the live content half changed.
 
 `data.release_drift` is `{status, reason, previous_release, files, files_count,
-tags, tags_count, allowed}`. `status` is `none`, `found` (drift, passed with
+tags, tags_count, allowed, previous_release_digest_mismatch}`. `status` is `none`, `found` (drift, passed with
 the flag) or `not_checked`. `files` and `tags` (as `<provider>/<path>`) are
 byte-sorted and capped at 200 entries with the full count beside them.
-`previous_release` is the release the record names, or `null`. `reason` is
-`null` unless:
+`previous_release` is the release the record names, or `null`.
+`previous_release_digest_mismatch` is `true` when the previous release's tag
+was read and its digest is not the one the record holds, and `false` when they
+are equal or the tag was not read. `reason` is `null` unless:
 
 - `status` is `not_checked`, and `reason` says why: `no_release_record` (the
   first-deploy gate covers that case), `git_managed` (the git gates compared
@@ -4914,9 +4930,16 @@ byte-sorted and capped at 200 entries with the full count beside them.
 - `status` is `none` or `found` and `reason` is `git_managed`: only the owned
   tags were compared.
 
-The human form prints one line: `release drift: none`, `release drift: <n>
-file(s), <m> tag(s) differ from <previous> and <release>`, or `release drift:
-not checked (<reason>)`. The paths are in the JSON data.
+The human form prints one line, in one of four forms:
+
+- `release drift: none`
+- `release drift: none (project files: git_managed)`
+- `release drift: <n> file(s), <m> tag(s) differ from <previous> and <release>`,
+  which also ends in ` (project files: git_managed)` when only the owned tags
+  were compared
+- `release drift: not checked (<reason>)`
+
+The paths are in the JSON data.
 
 The check applies these refusals with the flags a deploy will take, so a CI
 check job fails before a reviewer is asked to approve.
