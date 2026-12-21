@@ -402,7 +402,9 @@ async fn projects_check_release_drift_refuses() {
             "files_count": 1,
             "tags": [],
             "tags_count": 0,
-            "allowed": "the hotfix is void"
+            "allowed": "the hotfix is void",
+            // The record's digest is a stand-in, not what the tag holds.
+            "previous_release_digest_mismatch": true
         })
     );
     assert_only_gets(&methods(&server).await);
@@ -435,8 +437,19 @@ async fn projects_check_release_drift_reports_none() {
             "files_count": 0,
             "tags": [],
             "tags_count": 0,
-            "allowed": null
+            "allowed": null,
+            "previous_release_digest_mismatch": true
         })
+    );
+    // The record's stand-in digest is not what the tag holds: a warning
+    // names the tag and both digests.
+    let warnings = data["warnings"].as_array().expect("warnings");
+    assert!(
+        warnings.iter().any(|w| {
+            let w = w.as_str().unwrap_or_default();
+            w.contains("v0.9.0") && w.contains(&"a".repeat(64))
+        }),
+        "{warnings:?}"
     );
     assert_only_gets(&methods(&server).await);
 }

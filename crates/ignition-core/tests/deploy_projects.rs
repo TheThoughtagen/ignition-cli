@@ -913,13 +913,13 @@ fn edited_live() -> Vec<(&'static str, Vec<u8>)> {
 const CODE_KEY: &str = "ignition/script-python/cap/code.py";
 
 /// A checkout of v1.1.0 (`base_members`) whose git repository holds v1.0.0
-/// (`differing_live`), with the release record of v1.0.0.
+/// (`differing_live`), with the release record of v1.0.0 naming the digest
+/// that tag holds.
 fn two_releases() -> (Checkout, ProjectsInput) {
     let repo = checkout(&base_members());
     let previous = differing_live();
     tag_tree(&repo.repo, "v1.0.0", files_of(&previous));
-    // Another digest than any live one here: the comparison reads the tag.
-    put_record(&repo, "v1.0.0", &"b".repeat(64));
+    put_record(&repo, "v1.0.0", &artifact_sha(&checkout(&previous)));
     let mut input = repo.input();
     input.release = "v1.1.0".to_string();
     (repo, input)
@@ -1213,6 +1213,53 @@ async fn release_drift_needs_no_git_when_live_is_the_recorded_release() {
     assert_eq!(
         result.release_drift.previous_release.as_deref(),
         Some("v0.9.0")
+    );
+}
+
+/// The tag `--repo` holds for the recorded release is not what the record
+/// says was deployed: a warning naming the tag and both digests, and the
+/// report says so. Not a refusal: the comparison uses the tag.
+#[tokio::test]
+async fn release_drift_warns_when_the_previous_tag_is_not_what_was_deployed() {
+    let (repo, input) = two_releases();
+    let tag_sha = artifact_sha(&checkout(&differing_live()));
+    let recorded = "b".repeat(64);
+    put_record(&repo, "v1.0.0", &recorded);
+    // Live is v1.0.0's content, which the record does not name: the tag is
+    // read.
+    let result = prepare_with(&repo, &live_project(&differing_live()), &input)
+        .await
+        .expect("a mismatch is no refusal");
+    assert_eq!(result.action, ProjectAction::Import);
+    assert_eq!(result.release_drift.status, DriftStatus::None);
+    assert!(result.release_drift.previous_release_digest_mismatch);
+    assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+    let warning = &result.warnings[0];
+    assert!(
+        warning.contains("v1.0.0") && warning.contains(&tag_sha) && warning.contains(&recorded),
+        "{warning}"
+    );
+    let json = serde_json::to_value(&result).expect("json");
+    assert_eq!(
+        json["release_drift"]["previous_release_digest_mismatch"],
+        true
+    );
+
+    // The record names what the tag holds: no such warning, also when the
+    // tag is read and drift found.
+    put_record(&repo, "v1.0.0", &tag_sha);
+    let mut input = input;
+    input.allow_release_drift = Some("hotfix kept".to_string());
+    let result = prepare_with(&repo, &live_project(&edited_live()), &input)
+        .await
+        .expect("the reason lets it through");
+    assert_eq!(result.release_drift.status, DriftStatus::Found);
+    assert!(!result.release_drift.previous_release_digest_mismatch);
+    assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+    assert!(
+        !result.warnings[0].contains(&tag_sha),
+        "{:?}",
+        result.warnings
     );
 }
 

@@ -208,6 +208,11 @@ pub struct ReleaseDriftReport {
     pub tags_count: usize,
     /// The `--allow-release-drift` reason, when it let a refusal pass.
     pub allowed: Option<String>,
+    /// The previous release's tag was read and its project digest is not the
+    /// `artifact_sha256` the record says was deployed: the tag is not exactly
+    /// what the gateway received, which a warning names. False when they are
+    /// equal or the tag was not read.
+    pub previous_release_digest_mismatch: bool,
 }
 
 impl ReleaseDriftReport {
@@ -231,6 +236,7 @@ impl ReleaseDriftReport {
             tags: Vec::new(),
             tags_count: 0,
             allowed: None,
+            previous_release_digest_mismatch: false,
         }
     }
 }
@@ -307,6 +313,21 @@ impl DriftCheck<'_> {
             }
             Err(other) => return Err(other),
         };
+        // The tag is only taken to be what the gateway received: say so when
+        // its digest is not the one the record holds.
+        let recorded = self.record.artifact_sha256.as_str();
+        let none = ReleaseDriftReport {
+            previous_release_digest_mismatch: previous.digest.sha256 != recorded,
+            ..none
+        };
+        if none.previous_release_digest_mismatch {
+            warnings.push(format!(
+                "project {project}: the previous release {release} in --repo holds project digest \
+                 {tag}, but the release record says {recorded} was deployed; live files and tags \
+                 were compared with the tag",
+                tag = previous.digest.sha256
+            ));
+        }
         let files = match self.live {
             Some(live) if files_need => drifted_files(live, &previous.digest, self.new),
             _ => Vec::new(),
