@@ -3976,6 +3976,22 @@ fn readme_restore_reasons_cover_every_word() {
     }
 }
 
+/// The generic destructive branch's headline names every cause it covers,
+/// release drift included: files or tags that match neither release.
+#[test]
+fn apply_action_destructive_headline_names_release_drift() {
+    let text = repo_file(".github/actions/deploy-projects-apply/action.yml");
+    let at = text
+        .find("the deploy is a downgrade or a first change")
+        .expect("the generic destructive headline");
+    let line = text[at..].lines().next().unwrap_or_default();
+    assert!(
+        line.contains("release drift") && line.contains("match neither release"),
+        "{line}"
+    );
+    assert!(line.contains("never passes the allow flags"), "{line}");
+}
+
 /// 27-36 (WR-07, the 27-26 checkpoint, option-a): the apply action names a git
 /// gate refusal by its own cause. `git_unpushed`, `git_not_merged` and
 /// `git_dirty` end as kind `git_work_refused`; `git_sync_hazard` as
