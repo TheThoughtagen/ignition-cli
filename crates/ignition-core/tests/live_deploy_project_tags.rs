@@ -105,8 +105,10 @@ use ignition_core::client::webdev::build_deploy_zip;
 use ignition_core::client::{DeployApi, GatewayApi, ReqwestGatewayApi};
 use ignition_core::config::{Credential, Secret};
 use ignition_core::deploy::apply::preflight::DesignersPolicy;
+use ignition_core::deploy::git_remote::HostGit;
 use ignition_core::deploy::native_tags::encode_fs_name;
 use ignition_core::deploy::pair::{BACKUP_POLL_S, BackupNode, BackupPolicy};
+use ignition_core::deploy::release_drift::{TreeRead, read_release_tree};
 use ignition_core::deploy::tag_apply::IMPORT_BATCH_MAX_BYTES;
 use ignition_core::deploy::tag_canon::canonical_file_bytes;
 use ignition_core::deploy::tag_converge::{BackupTags, exports_converged};
@@ -156,6 +158,38 @@ fn require_env(name: &str) -> String {
         .ok()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| panic!("{name} must be set to run the live project tags gate"))
+}
+
+/// Each deploy over a record reads the recorded release back from its git
+/// tag (the release drift check), so the fixture tags every release it
+/// deploys, keeping the first content a name was deployed with.
+#[tokio::test]
+async fn tag_repo_releases_are_readable_by_the_drift_check() {
+    let repo = TagRepo::new("FixtureApp", "FixtureTags", "rig", "schema_version: 1\n");
+    let v1 = base_release();
+    repo.set_release(&v1);
+    let _ = repo.input("rig", "v1.0.0");
+    let removed = v1.keys().last().expect("a node").clone();
+    let mut v2 = v1.clone();
+    v2.remove(&removed);
+    repo.set_release(&v2);
+    let _ = repo.input("rig", "v1.1.0");
+    let _ = repo.input("rig", "v1.0.0");
+
+    let providers = ["FixtureTags".to_string()];
+    for (release, has_removed) in [("v1.0.0", true), ("v1.1.0", false)] {
+        let read = read_release_tree(&HostGit::new(), &repo.repo, release, &providers)
+            .await
+            .expect("read");
+        let TreeRead::Read(tree) = read else {
+            panic!("{release} is tagged: {read:?}");
+        };
+        assert_eq!(
+            tree.providers[0].nodes.contains_key(&removed),
+            has_removed,
+            "{release} holds the nodes it was deployed with"
+        );
+    }
 }
 
 #[test]
@@ -978,7 +1012,51 @@ impl TagRepo {
         }
     }
 
+    /// Tag the checkout as `release` the first time a deploy names it, so a
+    /// later deploy over that release's record can read it back for the
+    /// release drift check. A release name already tagged keeps its first
+    /// content: the record names what was deployed under it.
+    fn tag_release(&self, release: &str) {
+        if release.is_empty() {
+            return;
+        }
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&self.repo)
+                .args([
+                    "-c",
+                    "user.name=ign-live",
+                    "-c",
+                    "user.email=ign-live@example.invalid",
+                ])
+                .args(args)
+                .output()
+                .expect("git runs")
+        };
+        let tag = format!("refs/tags/{release}");
+        if git(&["rev-parse", "--verify", "--quiet", &tag])
+            .status
+            .success()
+        {
+            return;
+        }
+        for args in [
+            &["add", "-A"][..],
+            &["commit", "-q", "--allow-empty", "-m", release][..],
+            &["tag", release][..],
+        ] {
+            let out = git(args);
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
     fn input(&self, env: &str, release: &str) -> ProjectsInput {
+        self.tag_release(release);
         ProjectsInput {
             repo: self.repo.clone(),
             targets: self.targets.clone(),
