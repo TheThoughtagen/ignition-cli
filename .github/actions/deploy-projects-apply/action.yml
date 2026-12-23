@@ -89,10 +89,18 @@ inputs:
     description: "When exactly true, also verify the GitHub build-provenance attestation of the downloaded ign release asset with gh attestation verify, after the sha256 check and before the asset is extracted or run. Exactly true or false. It needs gh on the runner's PATH and a release built after attestations were added; v1.6.0-rc.2 and earlier have none. The sha256 check always runs."
     required: false
     default: 'false'
+  rehearsal-id:
+    description: "The id of a green rehearsal of the same inputs (the run id a rehearse run printed: 20261015T142233Z-a1b2c3), passed to ign as --rehearsal. A target whose targets/<env>.yaml declares require_rehearsal: true refuses a tag-owning apply without one (rehearsal_required), and ign refuses a record that is red or whose hashes or ign version differ from this apply's (rehearsal_stale); both leave the gateway untouched. Give it with rehearsal-artifact, or leave both empty."
+    required: false
+    default: ''
+  rehearsal-artifact:
+    description: "A directory on the runner (a relative path is relative to the workspace) that holds the rehearse run's artifact: its deploy/ tree, deploy/<gateway>/rehearsals/<rehearsal-id>.json with the same relative paths ign wrote below .ign/. Only deploy/ is copied, into .ign/deploy of the project repo (repo-dir), before ign runs; anything else in the directory is left where it is. The action fails before ign runs when that record is missing. Give it with rehearsal-id, or leave both empty."
+    required: false
+    default: ''
 
 outputs:
   outcome:
-    description: Classified outcome of the apply (created, imported, recorded, skipped, applied, imported_unverified, tags_rolled_back, rolled_back, applied_backup_unsynced, git_restore_failed, git_work_refused, git_sync_hazard_refused, rollback_failed, and so on).
+    description: Classified outcome of the apply (created, imported, recorded, skipped, applied, imported_unverified, tags_rolled_back, rolled_back, applied_backup_unsynced, git_restore_failed, git_work_refused, git_sync_hazard_refused, rehearsal_required, rehearsal_stale, rollback_failed, and so on).
     value: ${{ steps.report.outputs.outcome }}
   run_id:
     description: ign run id of the apply (empty when no run directory was written).
@@ -113,6 +121,8 @@ runs:
         IGN_BACKUP_TOKEN: ${{ inputs.backup-token }}
         IGN_SSH_KEY: ${{ inputs.ssh-key }}
         IGN_SSH_KEY_ENV: ${{ inputs.ssh-key-env }}
+        IGN_REHEARSAL_ID: ${{ inputs.rehearsal-id }}
+        IGN_REHEARSAL_ARTIFACT: ${{ inputs.rehearsal-artifact }}
       run: |
         # >>> body:apply-handoff
         set -euo pipefail
@@ -134,6 +144,18 @@ runs:
           if [ -z "$IGN_BACKUP_PROFILE" ] || [ -z "$IGN_BACKUP_URL" ] || [ -z "$IGN_BACKUP_TOKEN" ]; then
             fail "backup-profile, backup-url and backup-token must be given together (the token is the approving environment's IGN_BACKUP_TOKEN secret); nothing was applied"
           fi
+        fi
+        # A rehearsal is both inputs or neither; the id is also checked, against the
+        # shape ign mints, before it is used in a path or on the ign command line.
+        if [ -n "$IGN_REHEARSAL_ID" ] || [ -n "$IGN_REHEARSAL_ARTIFACT" ]; then
+          if [ -z "$IGN_REHEARSAL_ID" ] || [ -z "$IGN_REHEARSAL_ARTIFACT" ]; then
+            fail "rehearsal-id and rehearsal-artifact must be given together; nothing was applied"
+          fi
+          # RunId::generate_at in crates/ignition-core/src/deploy/apply/run_store.rs mints every
+          # rehearsal id: format "{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}Z-" then three random
+          # bytes as "{:02x}" each, so exactly six lowercase hex characters.
+          [[ "$IGN_REHEARSAL_ID" =~ ^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$ ]] \
+            || fail "the rehearsal-id input is not a rehearsal id such as 20261015T142233Z-a1b2c3; nothing was applied"
         fi
         echo "checked artifact_sha256 $IGN_ARTIFACT_SHA256 at targets commit $IGN_CHECKED_TARGETS_SHA"
         if [ -n "$IGN_TAGS_SHA256" ]; then echo "checked tags_sha256 $IGN_TAGS_SHA256"; fi
@@ -421,6 +443,8 @@ runs:
         IGN_ARTIFACT_SHA256: ${{ inputs.artifact-sha256 }}
         IGN_TAGS_SHA256: ${{ inputs.tags-sha256 }}
         IGN_DESIGNERS_TIMEOUT: ${{ inputs.designers-timeout }}
+        IGN_REHEARSAL_ID: ${{ inputs.rehearsal-id }}
+        IGN_REHEARSAL_ARTIFACT: ${{ inputs.rehearsal-artifact }}
       run: |
         # >>> body:run-apply
         # >>> shared:ign-env
@@ -561,11 +585,55 @@ runs:
             fail "targets/$IGN_ENV.yaml declares nodes.backup and the project owns tag providers, so the run reads the backup; pass backup-profile (the profile nodes.backup names), backup-url and backup-token (the approving environment's IGN_BACKUP_TOKEN secret); nothing was applied"
           fi
         fi
+        # A rehearsal is both inputs or neither (the handoff step checked this too). With an
+        # id, ign reads the rehearsal record from .ign/deploy of the repo, so the artifact's
+        # deploy tree is copied there first. Only deploy/ is copied: the artifact's root also
+        # holds the rehearse run's own output, which does not belong in .ign/. Every refusal
+        # comes before the copy and before ign runs, with nothing applied.
+        if [ -n "${IGN_REHEARSAL_ID:-}" ] || [ -n "${IGN_REHEARSAL_ARTIFACT:-}" ]; then
+          if [ -z "${IGN_REHEARSAL_ID:-}" ] || [ -z "${IGN_REHEARSAL_ARTIFACT:-}" ]; then
+            fail "rehearsal-id and rehearsal-artifact must be given together; nothing was applied"
+          fi
+        fi
+        rehearsal_args=()
+        if [ -n "${IGN_REHEARSAL_ID:-}" ]; then
+          # The shape RunId::generate_at in crates/ignition-core/src/deploy/apply/run_store.rs
+          # mints (six lowercase hex characters after the timestamp).
+          [[ "$IGN_REHEARSAL_ID" =~ ^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$ ]] \
+            || fail "the rehearsal-id input is not a rehearsal id such as 20261015T142233Z-a1b2c3; nothing was applied"
+          art_src="$IGN_REHEARSAL_ARTIFACT"
+          if [ "$RUNNER_OS" = "Windows" ]; then art_src="$(cygpath -u "$art_src")"; fi
+          if [ ! -d "$art_src/deploy" ] || [ -L "$art_src/deploy" ]; then
+            fail "the rehearsal-artifact holds no deploy directory; nothing was applied"
+          fi
+          found=0
+          for f in "$art_src"/deploy/*/rehearsals/"$IGN_REHEARSAL_ID".json; do
+            if [ -f "$f" ] && [ ! -L "$f" ]; then found=1; fi
+          done
+          if [ "$found" != 1 ]; then
+            fail "the rehearsal-artifact holds no deploy/<gateway>/rehearsals/$IGN_REHEARSAL_ID.json; nothing was applied"
+          fi
+          odd="$(find "$art_src/deploy" ! -type d ! -type f -print)"
+          if [ -n "$odd" ]; then
+            echo "$odd"
+            fail "the rehearsal-artifact's deploy tree holds a symlink or another entry that is not a plain file or directory; nothing was applied"
+          fi
+          ign_dir="$repo/.ign"
+          if [ -L "$ign_dir" ] || [ -L "$ign_dir/deploy" ]; then
+            fail "$repo/.ign or $repo/.ign/deploy is a symlink; nothing was applied"
+          fi
+          mkdir -p "$ign_dir/deploy" || fail "could not create $repo/.ign/deploy; nothing was applied"
+          cp -R -- "$art_src/deploy/." "$ign_dir/deploy/" \
+            || fail "could not copy the rehearsal-artifact's deploy tree into $repo/.ign/deploy; nothing was applied"
+          rehearsal_args=(--rehearsal "$IGN_REHEARSAL_ID")
+          echo "rehearsal: $IGN_REHEARSAL_ID"
+        fi
         touch "$out/.apply-start"
         set +e
         "$IGN_BIN" deploy projects --env "$IGN_ENV" --release "$IGN_RELEASE" \
           --repo "$repo" "${targets_args[@]}" \
           --artifact-sha256 "$IGN_ARTIFACT_SHA256" ${tags_args[@]+"${tags_args[@]}"} \
+          ${rehearsal_args[@]+"${rehearsal_args[@]}"} \
           --designers wait --designers-timeout "$((10#$IGN_DESIGNERS_TIMEOUT))" \
           --yes --json \
           > "$out/projects.stdout.json" 2> "$out/projects.stderr.json"
@@ -814,10 +882,25 @@ runs:
                 prefix + ' plan_stale: the live project or its owned tags changed since the check; nothing was imported; run the check again, review it and approve the new hash',
                 errDetails());
             }
+            // The rehearsal record does not prove this apply: it is red, or its hashes, ign
+            // version, environment or project differ from this apply's (exit 6, before any write).
+            if (exit === 6 && err && err.code === 'rehearsal_stale') {
+              return result(false, 'rehearsal_stale',
+                prefix + ' rehearsal_stale: the rehearsal does not prove this apply (it is red, or the tags, the repository or the ign version moved since it was made); nothing was written; rehearse again right before the apply and pass the new rehearsal-id and rehearsal-artifact',
+                errDetails());
+            }
             if (exit === 6 && err && (err.code === 'project_git_managed' || err.code === 'project_parent_invalid')) {
               return result(false, 'refused', prefix + ' refused (' + str(err.code) + '); nothing was written', errDetails());
             }
             if (exit === 2) {
+              // A target that declares require_rehearsal: true refuses a tag-owning apply that
+              // names no rehearsal record, or whose record is not in .ign/deploy (exit 2, before
+              // any write).
+              if (err && err.code === 'rehearsal_required') {
+                return result(false, 'rehearsal_required',
+                  prefix + ' refused: the target requires a green rehearsal of the same inputs and none was given or found; nothing was written; run the rehearsal first, then pass its rehearsal-id and rehearsal-artifact',
+                  errDetails());
+              }
               if (err && err.code === 'destructive_change_refused' && /^tag_removal\b/.test(str(err.message))) {
                 return result(false, 'tag_removal_refused',
                   prefix + ' refused: the release removes owned tags; this release of ign deletes them only with --allow-destructive, which this workflow does not pass; nothing was written; revert the removal in the repo, or run the destructive deploy by hand under review',

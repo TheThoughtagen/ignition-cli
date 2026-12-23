@@ -7237,6 +7237,8 @@ Inputs of the `deploy-projects-apply` action:
 | `designers-timeout` | no | `600` | seconds to wait for open Designer sessions, 1 to 86400 |
 | `ssl-verify` | no | `true` | verify gateway TLS certificates |
 | `verify-attestation` | no | `false` | as for the check action |
+| `rehearsal-id` | with `rehearsal-artifact` | empty | the id of a green rehearsal of the same inputs (`YYYYMMDDTHHMMSSZ-` and six lowercase hex characters, for example `20261015T142233Z-a1b2c3`, the id a `--rehearse` run prints), given to `ign` as `--rehearsal`. A target that declares `require_rehearsal: true` refuses a tag-owning apply without one (`rehearsal_required`, exit 2), and a record that is red or whose hashes or `ign` version differ from this apply's is `rehearsal_stale` (exit 6); both leave the gateway untouched. Any other value fails the action before `ign` runs |
+| `rehearsal-artifact` | with `rehearsal-id` | empty | a directory on the runner (a relative path is relative to the workspace) holding the rehearsal run's artifact: its `deploy/` tree, with `deploy/<gateway>/rehearsals/<rehearsal-id>.json` at the paths `ign` wrote below `.ign/`. Only `deploy/` is copied, into `.ign/deploy` of the project repo (`repo-dir`), before `ign` runs; the rest of the directory is not. The action fails before `ign` runs, with nothing applied, when that record is missing, when the tree holds a symlink, or when only one of `rehearsal-id` and `rehearsal-artifact` is given |
 
 The check action outputs `artifact_sha256`, `action`, `targets_sha` and
 `tags_sha256` (empty for a project that owns no tag providers; a `data.tags`
@@ -7246,8 +7248,8 @@ outputs `outcome` and `run_id`. `outcome` is one of `created`, `imported`,
 `tags_rolled_back`, `rolled_back` and `applied_backup_unsynced` (exit 6
 verdicts; the job fails), `rollback_failed` (the job fails), or a refusal
 such as `tag_removal_refused`, `tags_hash_missing`, `destructive_refused`,
-`git_work_refused`, `git_sync_hazard_refused`, `hash_mismatch` or
-`plan_stale`.
+`git_work_refused`, `git_sync_hazard_refused`, `rehearsal_required`,
+`rehearsal_stale`, `hash_mismatch` or `plan_stale`.
 
 Inputs of the `deploy-projects.yml` workflow (same-organization form):
 

@@ -4126,6 +4126,334 @@ fn apply_action_k11_names_git_repository() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// The apply action takes a rehearsal: `rehearsal-id` and `rehearsal-artifact`.
+// ---------------------------------------------------------------------------
+
+/// The declared block of one action input: the lines under `  <name>:`.
+fn action_input_block(text: &str, name: &str) -> String {
+    let inputs = text.split("\noutputs:").next().expect("inputs come first");
+    let at = inputs
+        .find(&format!("\n  {name}:\n"))
+        .unwrap_or_else(|| panic!("action.yml declares no {name} input"));
+    inputs[at..]
+        .lines()
+        .skip(2)
+        .take_while(|l| l.starts_with("    "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The text of the `if` branch that opens at `opener` in a run block: up to
+/// the first `fi` at the block's own indent (eight spaces).
+fn run_branch<'a>(run: &'a str, opener: &str) -> &'a str {
+    let at = run
+        .find(opener)
+        .unwrap_or_else(|| panic!("the run block lacks {opener:?}"));
+    let end = run[at..]
+        .find("\n        fi\n")
+        .unwrap_or_else(|| panic!("the branch {opener:?} does not end"));
+    &run[at..at + end]
+}
+
+/// Whether `id` has the shape `RunId::generate` mints: `YYYYMMDDTHHMMSSZ`,
+/// `-`, then exactly six lowercase hex characters.
+fn is_generated_run_id_shape(id: &str) -> bool {
+    let b = id.as_bytes();
+    b.len() == 8 + 1 + 6 + 1 + 1 + 6
+        && b[..8].iter().all(u8::is_ascii_digit)
+        && b[8] == b'T'
+        && b[9..15].iter().all(u8::is_ascii_digit)
+        && b[15] == b'Z'
+        && b[16] == b'-'
+        && b[17..]
+            .iter()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+}
+
+/// The apply action takes a rehearsal. Both inputs are optional and empty by
+/// default; with an id set, the ign command line gets `--rehearsal <id>` in a
+/// branch on a non-empty id; the id is checked against the shape the id
+/// generator in ignition-core mints; and only the artifact's `deploy` tree
+/// (never the artifact root, which also holds the rehearse step's two
+/// envelopes) is copied to `.ign/deploy` of the project repo before ign runs.
+#[test]
+fn apply_action_passes_the_rehearsal() {
+    let text = repo_file(".github/actions/deploy-projects-apply/action.yml");
+    for name in ["rehearsal-id", "rehearsal-artifact"] {
+        let block = action_input_block(&text, name);
+        assert!(block.contains("required: false"), "{name}: {block}");
+        assert!(block.contains("default: ''"), "{name}: {block}");
+    }
+
+    let steps = steps_of(&text);
+    let step = step_named(&steps, "Run ign deploy projects");
+    // The inputs reach the shell as step environment, never inside run:.
+    for line in [
+        "IGN_REHEARSAL_ID: ${{ inputs.rehearsal-id }}",
+        "IGN_REHEARSAL_ARTIFACT: ${{ inputs.rehearsal-artifact }}",
+    ] {
+        assert!(step.contains(line), "the ign step lacks {line}");
+    }
+    let run = run_block(step).expect("the ign step runs a script");
+    assert!(
+        !run.contains("${{") && !run.contains("inputs.rehearsal"),
+        "a rehearsal input is named inside run:"
+    );
+
+    // The branch on a non-empty id builds the flag; the ign command line
+    // expands it, after the branch.
+    let branch = run_branch(&run, "if [ -n \"${IGN_REHEARSAL_ID:-}\" ]; then");
+    assert!(
+        branch.contains("rehearsal_args=(--rehearsal \"$IGN_REHEARSAL_ID\")"),
+        "{branch}"
+    );
+    let branch_end = run.find(branch).expect("the branch is in the run") + branch.len();
+    let ign_at = run
+        .find("\"$IGN_BIN\" deploy projects")
+        .expect("the ign command line");
+    let command_len = run[ign_at..]
+        .find("> \"$out/projects.stdout.json\"")
+        .expect("the command redirects stdout");
+    let command = &run[ign_at..ign_at + command_len];
+    assert!(branch_end < ign_at, "the flag is built before ign runs");
+    assert!(
+        command.contains("${rehearsal_args[@]+\"${rehearsal_args[@]}\"}"),
+        "{command}"
+    );
+    assert_eq!(
+        run.matches("--rehearsal ").count(),
+        1,
+        "--rehearsal is built in exactly one place"
+    );
+
+    // The copy: the artifact's `deploy` tree only, into `.ign/deploy`, in the
+    // same branch (so before ign runs) and before the start marker is touched
+    // (so the stage step does not take the rehearsal's run directories for
+    // this apply's).
+    assert!(
+        branch.contains("cp -R -- \"$art_src/deploy/.\" \"$ign_dir/deploy/\""),
+        "{branch}"
+    );
+    assert!(
+        !branch.contains("\"$art_src/.\"") && !branch.contains("\"$art_src\"/. "),
+        "the artifact root must not be copied into .ign/: {branch}"
+    );
+    assert!(
+        run.find("ign_dir=\"$repo/.ign\"").is_some_and(|at| at
+            < run
+                .find("touch \"$out/.apply-start\"")
+                .expect("the start marker")),
+        "the copy comes before the start marker"
+    );
+
+    // The id's shape is the generator's: six lowercase hex characters, not
+    // the open `[0-9a-f]+`. The YAML cites its source, and the shape check
+    // below fails when the generator changes.
+    let re = "^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$";
+    assert!(text.contains(re), "action.yml lacks the id shape {re}");
+    assert!(
+        text.contains("RunId::generate_at")
+            && text.contains("crates/ignition-core/src/deploy/apply/run_store.rs"),
+        "the id shape does not cite the generator"
+    );
+    for _ in 0..50 {
+        let id = ignition_core::deploy::apply::run_store::RunId::generate();
+        assert!(
+            is_generated_run_id_shape(id.as_str()),
+            "the generator minted {id:?}, which does not have the shape {re}"
+        );
+    }
+    assert!(is_generated_run_id_shape("20261015T142233Z-a1b2c3"));
+    assert!(!is_generated_run_id_shape("20261015T142233Z-a1b2c3d"));
+
+    // The README documents both inputs in the apply action's table.
+    let readme = repo_file("README.md");
+    let table = readme
+        .split("Inputs of the `deploy-projects-apply` action:")
+        .nth(1)
+        .and_then(|t| t.split("The check action outputs").next())
+        .expect("the apply action's input table");
+    for needle in ["| `rehearsal-id`", "| `rehearsal-artifact`", "--rehearsal"] {
+        assert!(table.contains(needle), "the README table lacks {needle}");
+    }
+}
+
+/// Exactly one of the two rehearsal inputs is a refusal before ign runs, in
+/// the handoff step (before any checkout or download) and again in the ign
+/// step (before the artifact is copied). A rehearsal artifact without the
+/// record for the id is refused before ign runs too, and the id is checked
+/// before it is used in a path.
+#[test]
+fn apply_action_refuses_half_a_rehearsal() {
+    let text = repo_file(".github/actions/deploy-projects-apply/action.yml");
+    let steps = steps_of(&text);
+
+    // The handoff step reads its inputs bare (its environment always sets
+    // them); the ign step, which runs without `set -e`, defaults them.
+    for (name, body, id, artifact) in [
+        (
+            "Check the check-job handoff and the apply inputs",
+            "apply-handoff",
+            "\"$IGN_REHEARSAL_ID\"",
+            "\"$IGN_REHEARSAL_ARTIFACT\"",
+        ),
+        (
+            "Run ign deploy projects",
+            "run-apply",
+            "\"${IGN_REHEARSAL_ID:-}\"",
+            "\"${IGN_REHEARSAL_ARTIFACT:-}\"",
+        ),
+    ] {
+        let step = step_named(&steps, name);
+        assert!(
+            step.contains("IGN_REHEARSAL_ID: ${{ inputs.rehearsal-id }}")
+                && step.contains("IGN_REHEARSAL_ARTIFACT: ${{ inputs.rehearsal-artifact }}"),
+            "{name}: the step lacks both inputs in its environment"
+        );
+        let run = run_block(step).expect("the step runs a script");
+        assert!(run.contains(body), "{name}: the {body} body moved");
+        assert!(!run.contains("inputs.rehearsal"), "{name}: {run}");
+        // Either one set, and not the other: refused, nothing was applied.
+        let half = run_branch(&run, &format!("if [ -n {id} ] || [ -n {artifact} ]; then"));
+        assert!(
+            half.contains(&format!("[ -z {id} ] || [ -z {artifact} ]")),
+            "{name}: {half}"
+        );
+        assert!(
+            half.contains("rehearsal-id and rehearsal-artifact must be given together")
+                && half.contains("nothing was applied"),
+            "{name}: {half}"
+        );
+        assert!(
+            half.contains("fail "),
+            "{name}: the refusal is a failure, not a warning: {half}"
+        );
+    }
+
+    // The handoff step is the first step: it refuses before any checkout.
+    let first = steps.first().expect("the action has steps");
+    assert!(
+        first.contains("name: Check the check-job handoff and the apply inputs"),
+        "{first}"
+    );
+
+    // In the ign step: the id is checked, then the record must be in the
+    // artifact's deploy tree, all before the copy and before ign runs.
+    let run = run_block(step_named(&steps, "Run ign deploy projects")).expect("the ign script");
+    let branch = run_branch(&run, "if [ -n \"${IGN_REHEARSAL_ID:-}\" ]; then");
+    let at = |needle: &str| {
+        branch
+            .find(needle)
+            .unwrap_or_else(|| panic!("the rehearsal branch lacks {needle:?}: {branch}"))
+    };
+    let shape = at("=~ ^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$");
+    let record = at("/rehearsals/\"$IGN_REHEARSAL_ID\".json");
+    let symlinks = at("! -type d ! -type f");
+    let copy = at("cp -R --");
+    assert!(
+        shape < record && record < copy && symlinks < copy,
+        "the id, the record and the symlink checks come before the copy: {branch}"
+    );
+    assert!(
+        branch.contains("holds no deploy/<gateway>/rehearsals/$IGN_REHEARSAL_ID.json")
+            && branch.contains("nothing was applied"),
+        "{branch}"
+    );
+    // The destination `.ign` and `.ign/deploy` are real directories.
+    assert!(
+        branch.contains("[ -L \"$ign_dir\" ]") && branch.contains("[ -L \"$ign_dir/deploy\" ]"),
+        "{branch}"
+    );
+}
+
+/// The apply action ends a missing rehearsal (`rehearsal_required`, exit 2)
+/// and a stale one (`rehearsal_stale`, exit 6) as their own kinds, each with a
+/// headline that says nothing was written, before the catch-all of its exit
+/// code. ign's message text is `errDetails()`; no value reaches a shell.
+#[test]
+fn apply_action_classifies_rehearsal_refusals() {
+    let text = repo_file(".github/actions/deploy-projects-apply/action.yml");
+    let at = |needle: &str| {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("action.yml lacks {needle:?}"))
+    };
+    let usage = at("failed: pipeline bug (exit 2");
+    let generic_error = at("' failed (exit ' + exit + ', ' + str(err.code) + ')'");
+    let required = at("err.code === 'rehearsal_required'");
+    let stale = at("err.code === 'rehearsal_stale'");
+    assert!(
+        required < usage,
+        "rehearsal_required is matched before usage"
+    );
+    assert!(
+        stale < generic_error,
+        "rehearsal_stale is matched before the generic error"
+    );
+    // Each exit's own branch: required is a usage-class (exit 2) refusal,
+    // stale a target-state (exit 6) one.
+    let exit2 = at("if (exit === 2) {");
+    assert!(
+        exit2 < required,
+        "rehearsal_required sits in the exit 2 block"
+    );
+    let exit6 = at("if (exit === 6 && err && err.code === 'rehearsal_stale')");
+    assert!(
+        exit6 < stale,
+        "rehearsal_stale is matched under exit 6, not exit 2"
+    );
+
+    let required_branch = &text[required
+        ..required
+            + text[required..]
+                .find("\n              }\n")
+                .expect("the branch ends")];
+    let stale_branch = &text[stale
+        ..stale
+            + text[stale..]
+                .find("\n            }\n")
+                .expect("the branch ends")];
+    for (kind, branch) in [
+        ("'rehearsal_required'", required_branch),
+        ("'rehearsal_stale'", stale_branch),
+    ] {
+        for needle in [kind, "nothing was written", "errDetails()", "rehearsal"] {
+            assert!(
+                branch.contains(needle),
+                "{needle:?} is missing from {branch}"
+            );
+        }
+        // The values stay strings: no shell, no run: block.
+        assert!(
+            !branch.contains("${{") && !branch.contains("run:"),
+            "{branch}"
+        );
+    }
+
+    // The outcome output lists both kinds, here and in the README.
+    let desc = text
+        .lines()
+        .find(|l| l.contains("Classified outcome of the apply"))
+        .expect("the outcome description");
+    assert!(
+        desc.contains("rehearsal_required") && desc.contains("rehearsal_stale"),
+        "{desc}"
+    );
+    let readme = repo_file("README.md");
+    let kinds = readme
+        .split("`outcome` is one of")
+        .nth(1)
+        .and_then(|t| {
+            t.split("Inputs of the `deploy-projects.yml` workflow")
+                .next()
+        })
+        .expect("the README's outcome list");
+    assert!(
+        kinds.contains("`rehearsal_required`") && kinds.contains("`rehearsal_stale`"),
+        "{kinds}"
+    );
+}
+
 /// CodeRabbit #57: the hand restore of a saved `.git` names the right
 /// ledger root for each kind of node: a `local` node's save is below its data
 /// directory, an `ssh` node's below the deploy account's home
