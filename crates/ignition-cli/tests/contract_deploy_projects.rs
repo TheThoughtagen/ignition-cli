@@ -4524,7 +4524,9 @@ const APPLY_ACTION: &str = ".github/actions/deploy-projects-apply/action.yml";
 const REHEARSE_ACTION: &str = ".github/actions/deploy-projects-rehearse/action.yml";
 
 /// The three composite actions that run `ign deploy projects` over a project
-/// checkout, as `(path, text)`.
+/// checkout and read its git remote, as `(path, text)`. The rollback action
+/// is not among them: `--rollback-run` reads the gateway host's copy of a run
+/// and takes no `git-token` (see `rollback_action_*`).
 fn deploy_actions() -> [(&'static str, String); 3] {
     [
         (CHECK_ACTION, repo_file(CHECK_ACTION)),
@@ -5532,10 +5534,7 @@ fn readme_documents_the_rehearse_action() {
     let section = readme
         .split("Inputs of the `deploy-projects-rehearse` action:")
         .nth(1)
-        .and_then(|t| {
-            t.split("Inputs of the `deploy-projects.yml` workflow")
-                .next()
-        })
+        .and_then(|t| t.split("**Undoing an apply.**").next())
         .expect("the README's rehearse action section");
     for name in action_input_names(&repo_file(REHEARSE_ACTION)) {
         assert!(
@@ -5565,6 +5564,722 @@ fn readme_documents_the_rehearse_action() {
         assert!(
             flat.contains(needle),
             "the README's rehearse section lacks {needle:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The rollback action: `deploy-projects-rollback`.
+// ---------------------------------------------------------------------------
+
+const ROLLBACK_ACTION: &str = ".github/actions/deploy-projects-rollback/action.yml";
+
+/// The rollback action takes the apply action's inputs with the same names,
+/// requirements and defaults, plus `run-id` and `release`; it outputs the
+/// classified outcome and the recovery text. Nothing else is declared. It has
+/// no `git-token`: `--rollback-run` reads the gateway host's copy of the run
+/// and the gateway's own `.git`, never the project's remote.
+#[test]
+fn rollback_action_declares_its_inputs_and_outputs() {
+    let text = repo_file(ROLLBACK_ACTION);
+    let apply = repo_file(APPLY_ACTION);
+
+    let copied = [
+        "env",
+        "ign-version",
+        "master-profile",
+        "master-url",
+        "master-token",
+        "backup-profile",
+        "backup-url",
+        "backup-token",
+        "ssh-key-env",
+        "ssh-key",
+        "targets-token",
+        "targets-repository",
+        "targets-sha",
+        "targets-dir",
+        "repo-dir",
+        "ssl-verify",
+        "verify-attestation",
+        "artifact-suffix",
+    ];
+    for name in copied {
+        let want = input_contract(&apply, name);
+        assert!(!want.is_empty(), "the apply action's {name} has a contract");
+        assert_eq!(input_contract(&text, name), want, "{name}");
+    }
+    for name in ["run-id", "release"] {
+        assert_eq!(input_contract(&text, name), ["required: true"], "{name}");
+    }
+    let mut want: Vec<String> = copied.iter().map(|s| s.to_string()).collect();
+    want.extend(["run-id", "release"].map(String::from));
+    let mut got = action_input_names(&text);
+    got.sort();
+    want.sort();
+    assert_eq!(got, want, "the declared inputs");
+
+    assert_eq!(action_output_names(&text), ["outcome", "recovery"]);
+    for name in ["outcome", "recovery"] {
+        assert_eq!(
+            action_output_value(&text, name),
+            format!("${{{{ steps.report.outputs.{name} }}}}"),
+            "{name}"
+        );
+    }
+}
+
+/// The ign step undoes one run and nothing else: the command line is exactly
+/// `--rollback-run <run id> --repo <project> --targets <targets> --yes --json`
+/// after `--env`. `release` selects the checkout and never reaches ign (the
+/// flag refuses `--release`), the run id is checked against the shape ign
+/// mints before it is an argument, and the step ends in an output, not a
+/// failure, so the stage, upload and report steps run on every exit.
+#[test]
+fn rollback_action_runs_rollback_run() {
+    let text = repo_file(ROLLBACK_ACTION);
+    let apply = repo_file(APPLY_ACTION);
+    let steps = steps_of(&text);
+    let step = step_named(&steps, "Run ign deploy projects --rollback-run");
+    assert!(step.contains("id: run"), "{step}");
+    // The inputs reach the shell as step environment, never inside run:.
+    for line in [
+        "IGN_ENV: ${{ inputs.env }}",
+        "IGN_RUN_ID: ${{ inputs.run-id }}",
+        "IGN_REPO_DIR: ${{ inputs.repo-dir }}",
+        "IGN_SSH_KEY_ENV: ${{ inputs.ssh-key-env }}",
+        "IGN_MASTER_PROFILE: ${{ inputs.master-profile }}",
+        "IGN_BACKUP_PROFILE: ${{ inputs.backup-profile }}",
+    ] {
+        assert!(step.contains(line), "the ign step lacks {line}");
+    }
+    // The release only selects the checkout: this step never sees it.
+    assert!(
+        !step.contains("inputs.release") && !step.contains("IGN_RELEASE"),
+        "the ign step names the release: {step}"
+    );
+    let run = run_block(step).expect("the ign step runs a script");
+    assert!(!run.contains("${{"), "an expression inside run:");
+    let code = code_of(&run);
+
+    // The one command line, flattened.
+    assert_eq!(code.matches("\"$IGN_BIN\" deploy projects").count(), 1);
+    let ign_at = code
+        .find("\"$IGN_BIN\" deploy projects")
+        .expect("the ign command line");
+    let redirect = "> \"$out/rollback.stdout.json\" 2> \"$out/rollback.stderr.json\"";
+    let command_len = code[ign_at..]
+        .find(redirect)
+        .expect("the envelopes are written to the artifact's two root files");
+    let flat = code[ign_at..ign_at + command_len]
+        .replace("\\\n", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        flat,
+        "\"$IGN_BIN\" deploy projects --env \"$IGN_ENV\" --rollback-run \"$IGN_RUN_ID\" \
+         --repo \"$repo\" --targets \"$IGN_TARGETS_DIR\" --yes --json"
+    );
+    for never in [
+        "--release",
+        "--check",
+        "--artifact-sha256",
+        "--tags-sha256",
+        "--rehearse",
+        "--rehearsal",
+        "--allow-",
+        "--discard-",
+        "--designers",
+    ] {
+        assert!(!code.contains(never), "the ign step passes {never}");
+    }
+    assert!(
+        code.contains("repo=\"project/$IGN_REPO_DIR\""),
+        "--repo is the project checkout: {code}"
+    );
+
+    // The run id: the generator's shape, cited, checked before the command.
+    assert!(
+        run.contains("RunId::generate_at")
+            && run.contains("crates/ignition-core/src/deploy/apply/run_store.rs"),
+        "the run id shape cites the generator"
+    );
+    let checked = code
+        .find("[[ \"$IGN_RUN_ID\" =~ ^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$ ]]")
+        .expect("the run id is checked in the ign step");
+    assert!(checked < ign_at, "the run id is checked before ign runs");
+
+    // The marker the stage step reads is touched right before ign runs, and
+    // the step ends in its exit code as an output.
+    let marker = code
+        .find("touch \"$out/.rollback-start\"")
+        .expect("the start marker");
+    assert!(marker < ign_at, "the marker comes before ign");
+    assert!(
+        code.contains("echo \"exit_code=$rc\" >> \"$GITHUB_OUTPUT\"")
+            && code.trim_end().ends_with("exit 0"),
+        "{code}"
+    );
+
+    // A pair target whose tag-owning undo reads the backup: the apply's
+    // detection of `nodes.backup`, verbatim, and the refusal that follows it,
+    // before ign runs. `--rollback-run` always owns tags, so it is not gated
+    // on a tag hash as the apply's is.
+    let awk = |t: &str| {
+        let from = t
+            .find("declared=\"$(awk '")
+            .expect("the nodes.backup detection");
+        let tail = "' \"$target_file\")\"";
+        let len = t[from..].find(tail).expect("its end") + tail.len();
+        t[from..from + len].to_string()
+    };
+    assert_eq!(awk(&text), awk(&apply), "the nodes.backup detection");
+    assert!(
+        code.contains("if [ -z \"${IGN_BACKUP_PROFILE:-}\" ] && [ -f \"$target_file\" ]; then")
+            && code.contains("declares nodes.backup")
+            && code.contains("pass backup-profile"),
+        "{code}"
+    );
+}
+
+/// The ign environment, the install, the config and the targets are the
+/// apply action's blocks byte for byte, the checkouts read the release and
+/// the commit the apply read, and every input is validated before anything is
+/// checked out or downloaded.
+#[test]
+fn rollback_action_copies_the_apply_actions_blocks_and_checks_inputs_first() {
+    let text = repo_file(ROLLBACK_ACTION);
+    let apply = repo_file(APPLY_ACTION);
+    for name in ["targets-args", "install-ign", "write-config", "ign-env"] {
+        assert_eq!(
+            shared_block(&text, name),
+            shared_block(&apply, name),
+            "{name} is the apply action's block, verbatim"
+        );
+    }
+    // The apply action's verification of the targets commit, too.
+    let steps = steps_of(&text);
+    let apply_steps = steps_of(&apply);
+    assert_eq!(
+        step_named(&steps, "Verify targets commit").trim_end(),
+        step_named(&apply_steps, "Verify targets commit").trim_end(),
+        "the targets commit is verified as the apply does"
+    );
+
+    let first = steps.first().expect("the action has steps");
+    assert!(
+        first.contains("name: Check the rollback inputs"),
+        "the first step: {first}"
+    );
+    for line in [
+        "IGN_ENV: ${{ inputs.env }}",
+        "IGN_RUN_ID: ${{ inputs.run-id }}",
+        "IGN_RELEASE: ${{ inputs.release }}",
+        "IGN_CHECKED_TARGETS_SHA: ${{ inputs.targets-sha }}",
+    ] {
+        assert!(first.contains(line), "the first step lacks {line}");
+    }
+    let run = run_block(first).expect("the first step runs a script");
+    assert!(!run.contains("${{"), "an expression inside run:");
+    for needle in [
+        "[[ \"$IGN_ENV\" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]",
+        "[[ \"$IGN_RUN_ID\" =~ ^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$ ]]",
+        "[[ \"$IGN_RELEASE\" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$ ]]",
+        "[[ \"$IGN_CHECKED_TARGETS_SHA\" =~ ^[0-9a-f]{40}$ ]]",
+        "the run-id input is not an ign run id",
+        "release must be a tag",
+    ] {
+        assert!(
+            run.contains(needle),
+            "the first step lacks {needle:?}: {run}"
+        );
+    }
+    let position = |name: &str| {
+        steps
+            .iter()
+            .position(|s| s.contains(&format!("name: {name}")))
+            .unwrap_or_else(|| panic!("no step {name}"))
+    };
+    assert_eq!(position("Check the rollback inputs"), 0);
+    for later in [
+        "Checkout project",
+        "Checkout targets",
+        "Install ign",
+        "Write ign config",
+    ] {
+        assert!(position(later) > 0, "{later} comes after the input check");
+    }
+
+    // The project checkout is the release's tree, with its history, and
+    // keeps no credential; the targets are read at the commit the apply read.
+    let project = step_named(&steps, "Checkout project");
+    for line in [
+        "uses: actions/checkout@v7",
+        "ref: refs/tags/${{ inputs.release }}",
+        "path: project",
+        "fetch-depth: 0",
+        "persist-credentials: false",
+        "GIT_CONFIG_VALUE_0: 'false'",
+    ] {
+        assert!(project.contains(line), "the project checkout lacks {line}");
+    }
+    let targets = step_named(&steps, "Checkout targets");
+    for line in [
+        "uses: actions/checkout@v7",
+        "repository: ${{ inputs.targets-repository }}",
+        "ref: ${{ inputs.targets-sha }}",
+        "token: ${{ inputs.targets-token }}",
+        "path: targets",
+        "sparse-checkout: ${{ inputs.targets-dir }}",
+        "persist-credentials: false",
+    ] {
+        assert!(targets.contains(line), "the targets checkout lacks {line}");
+    }
+    assert!(!targets.contains("fetch-depth"), "{targets}");
+    let check = step_named(&steps, "Check targets inputs");
+    assert!(
+        check.contains("IGN_TARGETS_REF: ${{ inputs.targets-sha }}")
+            && check.contains("IGN_TARGETS_TOKEN: ${{ inputs.targets-token }}"),
+        "{check}"
+    );
+    // The two git steps of the family keep line endings as they are.
+    assert!(
+        step_named(&steps, "Run ign deploy projects --rollback-run")
+            .contains("GIT_CONFIG_VALUE_0: 'false'"),
+        "the ign step sets core.autocrlf=false"
+    );
+}
+
+/// The three secrets reach ign only as step environment of the two steps that
+/// need them (the input check, which tests them for emptiness, and the ign
+/// step, which hands them over under the names ign reads), never inside a
+/// `run:` block, never to the config step, never to the report step. No shell
+/// step sets the outputs: the report step does, from the envelopes.
+#[test]
+fn rollback_action_hands_secrets_to_ign_only() {
+    let text = repo_file(ROLLBACK_ACTION);
+    let steps = steps_of(&text);
+    for (input, line) in [
+        (
+            "master-token",
+            "IGN_MASTER_TOKEN: ${{ inputs.master-token }}",
+        ),
+        (
+            "backup-token",
+            "IGN_BACKUP_TOKEN: ${{ inputs.backup-token }}",
+        ),
+        ("ssh-key", "IGN_SSH_KEY: ${{ inputs.ssh-key }}"),
+    ] {
+        let uses: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains(&format!("inputs.{input} ")))
+            .collect();
+        assert_eq!(uses.len(), 2, "{input}: {uses:?}");
+        for use_ in &uses {
+            assert_eq!(use_.trim(), line, "{input}");
+        }
+        let carriers: Vec<&String> = steps.iter().filter(|s| s.contains(line)).collect();
+        assert_eq!(carriers.len(), 2, "{input}");
+        assert!(
+            carriers[0].contains("name: Check the rollback inputs")
+                && carriers[1].contains("name: Run ign deploy projects --rollback-run"),
+            "{input}: {carriers:?}"
+        );
+    }
+    for step in &steps {
+        if let Some(run) = run_block(step) {
+            assert!(!run.contains("${{"), "an expression inside run:");
+            let code = code_of(&run);
+            for needle in ["inputs.", "recovery", "outcome="] {
+                assert!(
+                    !code.contains(needle),
+                    "a run: block names {needle}:\n{run}"
+                );
+            }
+        }
+    }
+    let config = step_named(&steps, "Write ign config");
+    assert!(
+        !config.to_ascii_lowercase().contains("token"),
+        "the config step must not see a token: {config}"
+    );
+    let report = step_named(&steps, "Report rollback");
+    assert!(
+        !report.to_ascii_lowercase().contains("token")
+            && !report.contains("secrets.")
+            && !report.contains("IGN_SSH_KEY"),
+        "the report step must not see a secret: {report}"
+    );
+    // The apply action's git token has no counterpart here.
+    assert!(
+        !text.contains("git-token") && !text.contains("IGNITION_GIT_TOKEN"),
+        "--rollback-run reads no project remote"
+    );
+}
+
+/// What the rollback artifact holds, nothing else: the undo's own
+/// `run.json`, `result.json` and `events.ndjson` under `rollback-run/`, and
+/// the two envelopes at the root. The stage step copies those files by name,
+/// never a tree (the run directory also holds tag pre-images), takes only
+/// what is newer than the start marker, at most one run directory, then
+/// refuses when anything else is in the directory.
+#[test]
+fn rollback_action_uploads_only_the_run_files_and_envelopes() {
+    let text = repo_file(ROLLBACK_ACTION);
+    let steps = steps_of(&text);
+
+    let stage = step_named(&steps, "Stage rollback records");
+    assert!(stage.contains("if: always()"), "{stage}");
+    assert!(
+        stage.contains("IGN_REPO_DIR: ${{ inputs.repo-dir }}"),
+        "{stage}"
+    );
+    let run = run_block(stage).expect("the stage step runs a script");
+    assert!(!run.contains("${{"), "an expression inside run:");
+    let code = code_of(&run);
+    for tree_copy in ["cp -R", "cp -r", "cp -a", "rsync", "tar ", "zip "] {
+        assert!(
+            !code.contains(tree_copy),
+            "the stage step uses {tree_copy:?}"
+        );
+    }
+    assert!(
+        code.contains("for f in run.json result.json events.ndjson; do"),
+        "{code}"
+    );
+    assert!(
+        code.contains("cp \"$run_dir/$f\" \"$art/rollback-run/$f\""),
+        "{code}"
+    );
+    assert!(
+        code.contains("for f in rollback.stdout.json rollback.stderr.json; do")
+            && code.contains("cp \"$out/$f\" \"$art/$f\""),
+        "{code}"
+    );
+    assert_eq!(
+        code.matches("-newer \"$marker\"").count(),
+        1,
+        "the run directory find takes only what is newer than the marker: {code}"
+    );
+    assert!(code.contains("marker=\"$out/.rollback-start\""), "{code}");
+    assert!(
+        code.contains("more than one run directory"),
+        "the stage step refuses a second run directory"
+    );
+    assert!(
+        code.contains(
+            "rollback.stdout.json|rollback.stderr.json|rollback-run/run.json|\
+             rollback-run/result.json|rollback-run/events.ndjson) ;;"
+        ),
+        "{code}"
+    );
+    assert!(
+        code.contains("! -type d ! -type f -print"),
+        "a symlink or special file is found: {code}"
+    );
+    let refuse = code
+        .find("refusing to upload: unexpected entries in the artifact staging directory")
+        .expect("the refusal");
+    assert!(
+        code[refuse..].contains("exit 1"),
+        "the refusal fails the step"
+    );
+
+    // The upload: from the staging directory, under the named artifact, before
+    // the report step can fail the job.
+    let upload = step_named(&steps, "Upload rollback records");
+    for line in [
+        "uses: actions/upload-artifact@v7",
+        "name: ${{ steps.artifact.outputs.name }}",
+        "path: ${{ runner.temp }}/ign-artifacts",
+    ] {
+        assert!(upload.contains(line), "the upload lacks {line}: {upload}");
+    }
+    let position = |name: &str| {
+        steps
+            .iter()
+            .position(|s| s.contains(&format!("name: {name}")))
+            .unwrap_or_else(|| panic!("no step {name}"))
+    };
+    assert!(
+        position("Run ign deploy projects --rollback-run") < position("Stage rollback records")
+            && position("Stage rollback records") < position("Upload rollback records")
+            && position("Upload rollback records") < position("Report rollback"),
+        "run, stage, upload, report: in that order"
+    );
+
+    // The name: ign-rollback-<env>[-<suffix>]-<run id>-<attempt>, where the
+    // run id is the workflow run's.
+    let name = step_named(&steps, "Name the rollback artifact");
+    assert!(name.contains("id: artifact"), "{name}");
+    for line in [
+        "IGN_ENV: ${{ inputs.env }}",
+        "IGN_ARTIFACT_SUFFIX: ${{ inputs.artifact-suffix }}",
+        "IGN_WORKFLOW_RUN_ID: ${{ github.run_id }}",
+        "IGN_RUN_ATTEMPT: ${{ github.run_attempt }}",
+    ] {
+        assert!(name.contains(line), "the name step lacks {line}");
+    }
+    let run = code_of(&run_block(name).expect("the name step runs a script"));
+    assert!(run.contains("name=\"ign-rollback-$IGN_ENV\""), "{run}");
+    assert!(
+        run.contains("name=\"$name-$IGN_ARTIFACT_SUFFIX\"")
+            && run.contains(
+                "echo \"name=$name-$IGN_WORKFLOW_RUN_ID-$IGN_RUN_ATTEMPT\" >> \"$GITHUB_OUTPUT\""
+            ),
+        "{run}"
+    );
+    assert!(
+        run.contains("^([A-Za-z0-9][A-Za-z0-9._-]{0,39})?$"),
+        "the suffix is bounded: {run}"
+    );
+}
+
+/// A refused or failed stage never becomes an artifact. The stage step has an
+/// id, removes its staging directory on every non-zero exit, and the upload
+/// runs only when that step succeeded, whatever ign returned.
+#[test]
+fn rollback_action_never_uploads_a_refused_staging_dir() {
+    let text = repo_file(ROLLBACK_ACTION);
+    let steps = steps_of(&text);
+
+    let stage = step_named(&steps, "Stage rollback records");
+    assert!(stage.contains("id: stage"), "{stage}");
+    let code = code_of(&run_block(stage).expect("the stage step runs a script"));
+    let art_set = code
+        .find("art=\"$root/ign-artifacts\"")
+        .expect("the staging directory");
+    let trap = code
+        .find("trap 'rc=$?; if [ \"$rc\" -ne 0 ]; then rm -rf \"$art\"; fi' EXIT")
+        .expect("the stage step removes its staging directory when it fails");
+    let first_use = code
+        .find("mkdir -p \"$art\"")
+        .expect("the staging directory is created");
+    assert!(
+        art_set < trap && trap < first_use,
+        "the trap is set before the directory is created"
+    );
+
+    let upload = step_named(&steps, "Upload rollback records");
+    assert!(
+        upload.contains("\n      if: always() && steps.stage.outcome == 'success'\n"),
+        "the upload runs only when the stage step succeeded: {upload}"
+    );
+    assert!(
+        !upload.contains("steps.run.") && !upload.contains("exit_code"),
+        "the upload does not look at ign's verdict: {upload}"
+    );
+}
+
+/// A verified undo is the one green result, and ign reports it as exit 6 with
+/// `data.ok` false, the slug `deploy_rolled_back` and the outcome
+/// `rolled_back` or `tags_rolled_back` (the verdict an automatic rollback
+/// ends with too), so that is what the report step accepts. Every other
+/// result fails the job with a headline that says a person must recover, and
+/// for `rollback_failed`, `deploy_run_invalid` and `deploy_journal_present`
+/// the stderr message is the `recovery` output.
+#[test]
+fn rollback_action_names_a_person_on_failure() {
+    use ignition_core::actions::deploy_projects::ProjectOutcome;
+    use ignition_core::error::{CoreError, RollbackFailure, RollbackScope};
+
+    let text = repo_file(ROLLBACK_ACTION);
+    let steps = steps_of(&text);
+    let report = step_named(&steps, "Report rollback");
+    assert!(report.contains("id: report"), "{report}");
+    assert!(report.contains("if: always()"), "{report}");
+    assert!(
+        report.contains("uses: actions/github-script@v9"),
+        "{report}"
+    );
+    for line in [
+        "IGN_ENV: ${{ inputs.env }}",
+        "IGN_RUN_ID: ${{ inputs.run-id }}",
+        "IGN_RELEASE: ${{ inputs.release }}",
+        "IGN_EXIT: ${{ steps.run.outputs.exit_code }}",
+        "IGN_STAGE: ${{ steps.stage.outcome }}",
+    ] {
+        assert!(report.contains(line), "the report lacks {line}");
+    }
+    // The last step: nothing runs after the one that fails the job.
+    assert!(
+        steps
+            .last()
+            .is_some_and(|s| s.contains("name: Report rollback")),
+        "the report is the last step"
+    );
+    let script = report
+        .split("script: |\n")
+        .nth(1)
+        .expect("the report holds a script");
+    assert!(!script.contains("${{"), "an expression inside the script");
+
+    // ign's own words, from ign: the verdict, its outcomes and the codes.
+    let verdict_slug = ignition_core::deploy::apply::ROLLED_BACK_SLUG;
+    let outcomes = [
+        ProjectOutcome::RolledBack.as_str(),
+        ProjectOutcome::TagsRolledBack.as_str(),
+    ];
+    let failure = RollbackFailure {
+        run_id: "20261015T142233Z-a1b2c3".into(),
+        env: "prod".into(),
+        run_dir: None,
+        journal: "j".into(),
+        cause: "rollback_run: x".into(),
+        scope: RollbackScope::Projects,
+    };
+    let errors = [
+        CoreError::RollbackFailed(Box::new(failure)),
+        CoreError::DeployRunInvalid {
+            run_id: "20261015T142233Z-a1b2c3".into(),
+            problem: "p".into(),
+        },
+        CoreError::DeployJournalPresent {
+            run_id: "20261015T142233Z-a1b2c3".into(),
+            env: "prod".into(),
+            location: "l".into(),
+            recover_with: None,
+        },
+    ];
+    let codes: Vec<&str> = errors.iter().map(CoreError::code).collect();
+    assert_eq!(
+        codes,
+        [
+            "rollback_failed",
+            "deploy_run_invalid",
+            "deploy_journal_present"
+        ]
+    );
+    for err in &errors {
+        assert_eq!(err.exit_code(), 6, "{}", err.code());
+    }
+
+    // Green: a verified undo and nothing else.
+    assert!(
+        script.contains(
+            "const data = so && so.ok === true && so.data && typeof so.data === 'object' ? so.data : null;"
+        ),
+        "the verdict is read from a success envelope: {script}"
+    );
+    let green = format!(
+        "if (exitRaw === '6' && data && data.ok === false && data.slug === '{verdict_slug}' \
+         && ['{}', '{}'].includes(data.outcome)) {{",
+        outcomes[0], outcomes[1]
+    );
+    assert!(
+        script.contains(&green),
+        "green is exactly a verified undo ({green}): {script}"
+    );
+    // That is the only branch that returns ok.
+    assert_eq!(
+        script.matches("result(true,").count(),
+        1,
+        "one green result: {script}"
+    );
+    // Red: the three codes name the recovery, and every failure says who.
+    let list = codes
+        .iter()
+        .map(|c| format!("'{c}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(
+        script.contains(&format!("const recoveryCodes = [{list}];")),
+        "{script}"
+    );
+    assert!(
+        script.contains("const person = 'a person must recover';"),
+        "{script}"
+    );
+    assert!(
+        script.contains("if (!r.ok) core.setFailed(r.headline);"),
+        "{script}"
+    );
+    assert_eq!(script.matches("core.setFailed(").count(), 1, "{script}");
+    // The recovery is the stderr envelope's message, flattened to one line,
+    // set only for those codes and only through core.setOutput (which writes
+    // $GITHUB_OUTPUT with a random delimiter), never by a shell step.
+    for needle in [
+        "recovery: flat(err.message)",
+        "recoveryCodes.includes(err.code)",
+        "core.setOutput('recovery', r.recovery);",
+        "core.setOutput('outcome', r.kind);",
+    ] {
+        assert!(script.contains(needle), "the report lacks {needle:?}");
+    }
+    assert_eq!(script.matches("core.setOutput('recovery'").count(), 1);
+    assert_eq!(script.matches("core.setOutput('outcome'").count(), 1);
+    // A staging failure never turns a verified undo red (the gateway is
+    // restored); it is a warning, and the summary says nothing was uploaded.
+    assert!(
+        script.contains("const staged = str(env.IGN_STAGE) === 'success';"),
+        "{script}"
+    );
+    assert!(
+        script.contains("core.warning("),
+        "an unstaged artifact is a warning: {script}"
+    );
+    // ign's own words reach the summary as text, never a shell.
+    assert!(script.contains("fence("), "{script}");
+}
+
+/// The README documents the rollback action: every input it declares, its
+/// outputs, the job result, the artifact's layout and what `release` is for.
+#[test]
+fn readme_documents_the_rollback_action() {
+    let readme = repo_file("README.md");
+    let section = readme
+        .split("Inputs of the `deploy-projects-rollback` action:")
+        .nth(1)
+        .and_then(|t| {
+            t.split("Inputs of the `deploy-projects.yml` workflow")
+                .next()
+        })
+        .expect("the README's rollback action section");
+    for name in action_input_names(&repo_file(ROLLBACK_ACTION)) {
+        assert!(
+            section.contains(&format!("`{name}`")),
+            "the README's rollback section lacks the input {name}"
+        );
+    }
+    for name in action_output_names(&repo_file(ROLLBACK_ACTION)) {
+        assert!(
+            section.contains(&format!("`{name}`")),
+            "the README's rollback section lacks the output {name}"
+        );
+    }
+    let before = readme
+        .split("Inputs of the `deploy-projects-rollback` action:")
+        .next()
+        .expect("text before the table");
+    let intro = before
+        .rsplit("**Undoing an apply.**")
+        .next()
+        .expect("the section's introduction");
+    let flat = format!("{intro} {section}")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for needle in [
+        "ign deploy projects --env <env> --rollback-run <run-id>",
+        "`release` is not passed to `ign`",
+        "ign-rollback-<env>[-<suffix>]-<workflow run id>-<attempt>",
+        "rollback-run/run.json",
+        "rollback.stdout.json",
+        "rollback.stderr.json",
+        "exit 6",
+        "deploy_rolled_back",
+        "tags_rolled_back",
+        "a person must recover",
+        "rollback_failed",
+        "deploy_run_invalid",
+        "deploy_journal_present",
+        "steps.stage.outcome == 'success'",
+        "removes its staging directory",
+    ] {
+        assert!(
+            flat.contains(needle),
+            "the README's rollback section lacks {needle:?}"
         );
     }
 }

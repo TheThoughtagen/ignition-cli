@@ -7369,6 +7369,115 @@ only `deploy/` into `.ign/deploy` of the project repo, so the record lands where
           rehearsal-artifact: ${{ runner.temp }}/rehearsal
 ```
 
+**Undoing an apply.** The `deploy-projects-rollback` action runs
+`ign deploy projects --env <env> --rollback-run <run-id> --repo <project>
+--targets <targets> --yes --json` (`--rollback-run`, see `deploy projects`,
+**Undoing a run**): it undoes the latest tag-owning run of the project on that
+gateway from the copy the gateway host keeps, so that the owned tags, their
+groups, the provider settings, the tag records and the project are back at that
+run's pre-image. Use it when post-deploy checks reject an apply that ended
+`applied`, or to retry an apply that ended `rollback_failed` or was refused
+`deploy_journal_present`. Run it in a job that holds the apply's write secrets
+(the same `environment:`), after the apply job, with the `targets_sha` the
+check job reported. It passes no hash, no `--check`, no `--designers` and none
+of the allow flags: an open Designer session that the undo would have to import
+over refuses it (`deploy_preflight_failed`), and a person closes it and runs the
+action again.
+
+`release` is not passed to `ign`: `--rollback-run` takes no `--release`. It
+selects the project checkout (`refs/tags/<release>`, full history), so that
+`--repo` holds the tree of the release being undone, which `ign` reads for
+`deploy/project.yaml` and the owned tag files; `--targets` is the targets
+checkout at `targets-sha`. Both are needed: `--rollback-run` accepts and reads
+`--repo` and `--targets` exactly as a deploy does.
+
+Inputs of the `deploy-projects-rollback` action:
+
+| Input | Required | Default | Meaning |
+|-------|----------|---------|---------|
+| `env`, `ign-version`, `master-profile`, `master-url` | yes | | as for the apply action; `env` is the environment the apply ran on |
+| `release` | yes | | the release tag of the run being undone, for example `github.ref_name`. It is only checked out; it is not given to `ign` |
+| `run-id` | yes | | the `ign` run id of the apply to undo (`YYYYMMDDTHHMMSSZ-` and six lowercase hex characters, for example `20261015T142233Z-a1b2c3`): the apply action's `run_id` output, or the run id a `deploy_journal_present` refusal names. The host keeps the pre-image of the latest tag-owning run of the project only, so any other id is `deploy_run_invalid`. A value of another shape fails the action before anything is checked out |
+| `master-token` | yes | | the write-capable gateway token: the environment's `IGN_MASTER_TOKEN` |
+| `backup-profile`, `backup-url`, `backup-token` | for a pair target | empty | as for the apply action. An undo always owns tags, so on a target that declares `nodes.backup` the action fails before `ign` runs, with nothing undone, unless all three are given |
+| `targets-token` | yes | | `IGN_TARGETS_TOKEN` |
+| `targets-sha` | yes | | the commit of `targets-repository` the apply read: the check job's `targets_sha` output (40 lowercase hex). The action reads the targets at exactly this commit and stops if the checkout is anywhere else |
+| `ssh-key`, `ssh-key-env` | no | empty | as for the apply action |
+| `repo-dir`, `targets-repository`, `targets-dir` | no | as for the apply | the project repo root and where the targets are read from |
+| `ssl-verify` | no | `true` | verify gateway TLS certificates |
+| `verify-attestation` | no | `false` | as for the check action |
+| `artifact-suffix` | no | empty | a discriminator for the artifact name below, as for the apply action. Set a different one for each undo of the same `env` in one workflow run |
+
+There is no `git-token`: `--rollback-run` reads the gateway host's copy of the
+run and the gateway's own `.git`, not the project's remote.
+
+The action outputs `outcome` and `recovery`. `outcome` is `rolled_back` or
+`tags_rolled_back` for a verified undo (the job succeeds), `rollback_failed`,
+`deploy_run_invalid` or `deploy_journal_present` for `ign`'s error of that
+code, or `preflight_failed`, `refused`, `error`, `unparsed`, `unexpected`,
+`not_started` or `not_finished` (the job fails). `recovery` is the stderr
+`error.message` of `ign` when the code is `rollback_failed`,
+`deploy_run_invalid` or `deploy_journal_present`, on one line, and empty
+otherwise: for `rollback_failed` it lists what is left to put back by hand from
+the pre-images the host keeps; for `deploy_journal_present` it names the run
+whose journal is on the host, which is the `run-id` to undo. It is set through
+`core.setOutput`, which writes `$GITHUB_OUTPUT` with a random delimiter, and
+holds only what `ign` printed: no token reaches the report step.
+
+**The job result.** The job succeeds for a verified undo only. `ign` reports it
+as exit 6 with a success envelope whose `data` is the verdict, `data.ok` false,
+`data.slug` `deploy_rolled_back` and `data.outcome` `rolled_back` (the project
+was imported back) or `tags_rolled_back` (it was not touched), the same verdict
+an automatic rollback ends with; the action takes that, and nothing else, as
+success, and the headline says the pre-image of that run is back. A backup that
+did not converge afterwards is a warning in the summary and an annotation, and
+the job still succeeds: the master is restored and verified. Every other result
+fails the job with a headline that says a person must recover: `rollback_failed`
+(the undo did not finish, the gateway is partly restored, the host journal
+stays; do not re-run before what `recovery` lists is put back), `deploy_run_invalid`
+and `deploy_journal_present` (the undo did not start), a preflight or exit 2
+refusal (it did not start), any other error or an unreadable result (the
+gateway may be partly restored), exit 0 (never expected), and a step before
+`ign` that failed (`not_started`) or an `ign` that did not return
+(`not_finished`).
+
+**The artifact.** `ign-rollback-<env>[-<suffix>]-<workflow run id>-<attempt>`
+holds these files and nothing else; the stage step fails, removes its staging
+directory, and nothing is uploaded, when anything else is in it:
+
+- `rollback-run/run.json`, `rollback-run/result.json` and
+  `rollback-run/events.ndjson`, the undo's own run directory
+  (`.ign/deploy/<gateway>/<undo run id>/`), without its pre-images or exports;
+- `rollback.stdout.json` and `rollback.stderr.json`, `ign`'s two envelopes, at
+  the root.
+
+The upload runs only after a clean stage (`steps.stage.outcome == 'success'`),
+whatever `ign` returned. A stage that refuses, or fails in any other way,
+removes its staging directory, so nothing is uploaded: a refused or partial
+staging directory never becomes an artifact. That is a warning, never a red
+job, when the undo itself was verified.
+
+```yaml
+  rollback-prod:
+    needs: [check-prod, apply-prod, postcheck-prod]
+    if: ${{ always() && needs.apply-prod.result == 'success' && needs.postcheck-prod.result == 'failure' }}
+    runs-on: [self-hosted, windows, ign-deploy-prod]
+    environment: prod
+    steps:
+      - uses: TheThoughtagen/ignition-cli/.github/actions/deploy-projects-rollback@<release tag>
+        with:
+          env: prod
+          ign-version: v1.6.0
+          release: ${{ github.ref_name }}
+          # the apply job exports the apply action's run_id output
+          run-id: ${{ needs.apply-prod.outputs.run_id }}
+          master-profile: prod
+          master-url: https://gateway.example.com:8043
+          targets-sha: ${{ needs.check-prod.outputs.targets_sha }}
+          master-token: ${{ secrets.IGN_MASTER_TOKEN }}
+          targets-token: ${{ secrets.IGN_TARGETS_TOKEN }}
+```
+
 Inputs of the `deploy-projects.yml` workflow (same-organization form):
 
 | Input | Required | Default | Meaning |

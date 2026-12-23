@@ -1,0 +1,792 @@
+name: ign deploy projects rollback
+description: >-
+  Undo one Ignition project apply: runs `ign deploy projects --rollback-run <run-id>`, which puts the
+  latest tag-owning run's pre-image (its owned tags, tag groups, provider settings and tag records, and
+  the project) back from the copy the gateway host keeps. Run it in a job that holds the apply's write
+  secrets, after post-deploy checks rejected the apply or after the apply ended rollback_failed. The
+  job succeeds only for a verified undo; every other result fails it with a headline that says a person
+  must recover.
+
+inputs:
+  env:
+    description: Environment name; selects targets/<env>.yaml below targets-dir and the entry in deploy/project.yaml. It is the environment the apply ran on.
+    required: true
+  ign-version:
+    description: ign release tag to install, for example v1.6.0.
+    required: true
+  release:
+    description: Release tag of the run being undone, for example v1.4.0. It is only checked out (refs/tags/<release>, full history), so that repo-dir holds that release's tree; it is not passed to ign, whose --rollback-run takes no --release.
+    required: true
+  run-id:
+    description: "The ign run id of the apply to undo (YYYYMMDDTHHMMSSZ- and six lowercase hex characters, for example 20261015T142233Z-a1b2c3): the run_id output of the apply action, or the run id a deploy_journal_present refusal names. The gateway host keeps the pre-image of the latest tag-owning run of the project only; any other run id is refused deploy_run_invalid."
+    required: true
+  master-profile:
+    description: ign profile name of the master gateway.
+    required: true
+  master-url:
+    description: Gateway URL of the master profile.
+    required: true
+  master-token:
+    description: Write-capable API token of this environment's gateway, the one the apply used. Pass the approving GitHub environment's IGN_MASTER_TOKEN secret; run this action in a job whose environment is that environment.
+    required: true
+  backup-profile:
+    description: ign profile name of the backup gateway, for a target whose targets/<env>.yaml declares nodes.backup. It must be the profile that nodes.backup names. The undo of a tag-owning run reads the backup (GET requests only) to wait for the restored tags there. Give it with backup-url and backup-token, or leave all three empty for a single-node target.
+    required: false
+    default: ''
+  backup-url:
+    description: Gateway URL of the backup profile. Given with backup-profile.
+    required: false
+    default: ''
+  backup-token:
+    description: API token of the backup gateway; read access is enough, the run never writes the backup. Pass the approving GitHub environment's IGN_BACKUP_TOKEN secret. Given with backup-profile.
+    required: false
+    default: ''
+  targets-token:
+    description: Token with contents read on targets-repository only.
+    required: true
+  targets-repository:
+    description: Repository holding targets/<env>.yaml and the known_hosts files, as owner/name.
+    required: false
+    default: WhiskeyHouse/whk-onprem-infra-iac
+  targets-sha:
+    description: The commit of targets-repository the apply read (the targets_sha output of the check job, 40 lowercase hex). The undo reads the targets at exactly this commit.
+    required: true
+  targets-dir:
+    description: Folder of targets-repository that holds targets/ (the --targets directory).
+    required: false
+    default: ignition
+  repo-dir:
+    description: Project repo root, relative to the project checkout.
+    required: false
+    default: .
+  ssl-verify:
+    description: Verify gateway TLS certificates (exactly true or false).
+    required: false
+    default: 'true'
+  ssh-key-env:
+    description: "Name of the environment variable that the target's nodes.*.ssh.key_env names, for example DEPLOY_SSH_KEY. It must not be PATH, HOME, BASH_ENV, ENV, IFS, SHELLOPTS, PS4 or CDPATH, and must not start with GITHUB_, RUNNER_, ACTIONS_, IGNITION_, IGN_, LD_ or DYLD_. Receives the ssh-key input."
+    required: false
+    default: ''
+  ssh-key:
+    description: Private key text for the undo's ssh target. Pass the approving GitHub environment's IGN_SSH_KEY secret. Required when ssh-key-env is set.
+    required: false
+    default: ''
+  artifact-suffix:
+    description: "Optional discriminator for the artifact name ign-rollback-<env>[-<suffix>]-<workflow run id>-<attempt>. Set a different value for each undo of the same env in one workflow run (two projects, two repo-dirs, a matrix): the artifact upload rejects a second artifact with the same name. Empty, or 1 to 40 characters of letters, digits, dot, underscore and hyphen, starting with a letter or digit."
+    required: false
+    default: ''
+  verify-attestation:
+    description: "When exactly true, also verify the GitHub build-provenance attestation of the downloaded ign release asset with gh attestation verify, after the sha256 check and before the asset is extracted or run. Exactly true or false. It needs gh on the runner's PATH and a release built after attestations were added; v1.6.0-rc.2 and earlier have none. The sha256 check always runs."
+    required: false
+    default: 'false'
+
+outputs:
+  outcome:
+    description: "Classified outcome of the undo: rolled_back or tags_rolled_back for a verified undo (the job succeeds); rollback_failed, deploy_run_invalid or deploy_journal_present for ign's error of that code; or preflight_failed, refused, error, unparsed, unexpected, not_started or not_finished (the job fails)."
+    value: ${{ steps.report.outputs.outcome }}
+  recovery:
+    description: "The stderr error message of ign, on one line, when its code is rollback_failed, deploy_run_invalid or deploy_journal_present: what is left to put back by hand, or the run id whose journal is on the host. Empty otherwise."
+    value: ${{ steps.report.outputs.recovery }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check the rollback inputs
+      shell: bash
+      env:
+        IGN_ENV: ${{ inputs.env }}
+        IGN_RUN_ID: ${{ inputs.run-id }}
+        IGN_RELEASE: ${{ inputs.release }}
+        IGN_CHECKED_TARGETS_SHA: ${{ inputs.targets-sha }}
+        IGN_MASTER_TOKEN: ${{ inputs.master-token }}
+        IGN_BACKUP_PROFILE: ${{ inputs.backup-profile }}
+        IGN_BACKUP_URL: ${{ inputs.backup-url }}
+        IGN_BACKUP_TOKEN: ${{ inputs.backup-token }}
+        IGN_SSH_KEY: ${{ inputs.ssh-key }}
+        IGN_SSH_KEY_ENV: ${{ inputs.ssh-key-env }}
+      run: |
+        # >>> body:rollback-inputs
+        set -euo pipefail
+        fail() { echo "::error::$*"; exit 1; }
+        [[ "$IGN_ENV" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || fail "env must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+        # RunId::generate_at in crates/ignition-core/src/deploy/apply/run_store.rs mints every
+        # run id: "{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}Z-" then three random bytes as "{:02x}"
+        # each, so exactly six lowercase hex characters. The id is checked before it is used.
+        [[ "$IGN_RUN_ID" =~ ^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$ ]] \
+          || fail "the run-id input is not an ign run id such as 20261015T142233Z-a1b2c3; nothing was undone"
+        # The release only selects the checkout (refs/tags/<release>), so it is checked before
+        # that checkout and never reaches ign.
+        [[ "$IGN_RELEASE" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$ ]] \
+          || fail "release must be a tag such as v1.4.0; nothing was undone"
+        [[ "$IGN_CHECKED_TARGETS_SHA" =~ ^[0-9a-f]{40}$ ]] \
+          || fail "the targets-sha input is not the 40 lowercase hex commit the apply read; nothing was undone"
+        [ -n "$IGN_MASTER_TOKEN" ] \
+          || fail "the master-token input is empty: run this action in a job whose environment: is the approving GitHub environment and pass that environment's IGN_MASTER_TOKEN secret as master-token; nothing was undone"
+        if [ -n "$IGN_SSH_KEY_ENV" ] && [ -z "$IGN_SSH_KEY" ]; then
+          fail "ssh-key-env is set but the ssh-key input is empty: pass the approving environment's IGN_SSH_KEY secret as ssh-key; nothing was undone"
+        fi
+        if [ -n "$IGN_BACKUP_PROFILE" ] || [ -n "$IGN_BACKUP_URL" ] || [ -n "$IGN_BACKUP_TOKEN" ]; then
+          if [ -z "$IGN_BACKUP_PROFILE" ] || [ -z "$IGN_BACKUP_URL" ] || [ -z "$IGN_BACKUP_TOKEN" ]; then
+            fail "backup-profile, backup-url and backup-token must be given together (the token is the approving environment's IGN_BACKUP_TOKEN secret); nothing was undone"
+          fi
+        fi
+        echo "undoing run $IGN_RUN_ID of release $IGN_RELEASE on $IGN_ENV, targets at commit $IGN_CHECKED_TARGETS_SHA"
+        # <<< body:rollback-inputs
+
+    - name: Name the rollback artifact
+      id: artifact
+      shell: bash
+      env:
+        IGN_ENV: ${{ inputs.env }}
+        IGN_ARTIFACT_SUFFIX: ${{ inputs.artifact-suffix }}
+        IGN_WORKFLOW_RUN_ID: ${{ github.run_id }}
+        IGN_RUN_ATTEMPT: ${{ github.run_attempt }}
+      run: |
+        # >>> body:artifact-name
+        set -euo pipefail
+        fail() { echo "::error::$*"; exit 1; }
+        [[ "$IGN_ENV" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || fail "env must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+        [[ "$IGN_ARTIFACT_SUFFIX" =~ ^([A-Za-z0-9][A-Za-z0-9._-]{0,39})?$ ]] \
+          || fail "artifact-suffix must be empty or 1 to 40 characters of letters, digits, dot, underscore and hyphen, starting with a letter or digit"
+        name="ign-rollback-$IGN_ENV"
+        if [ -n "$IGN_ARTIFACT_SUFFIX" ]; then name="$name-$IGN_ARTIFACT_SUFFIX"; fi
+        echo "name=$name-$IGN_WORKFLOW_RUN_ID-$IGN_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+        # <<< body:artifact-name
+
+    - name: Check targets inputs
+      shell: bash
+      env:
+        IGN_TARGETS_REPOSITORY: ${{ inputs.targets-repository }}
+        IGN_TARGETS_REF: ${{ inputs.targets-sha }}
+        IGN_TARGETS_DIR_INPUT: ${{ inputs.targets-dir }}
+        IGN_TARGETS_CHECKOUT: targets
+        IGN_TARGETS_REQUIRED: 'true'
+        IGN_TARGETS_TOKEN: ${{ inputs.targets-token }}
+      run: |
+        # >>> body:targets-args
+        # >>> shared:targets-args
+        set -euo pipefail
+        fail() { echo "::error::$*"; exit 1; }
+        if [ -z "$IGN_TARGETS_REPOSITORY" ]; then
+          [ "$IGN_TARGETS_REQUIRED" != "true" ] || fail "targets-repository must not be empty"
+          exit 0
+        fi
+        [[ "$IGN_TARGETS_REPOSITORY" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,100}$ ]] \
+          || fail "targets-repository must be owner/name"
+        [[ "$IGN_TARGETS_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ ]] \
+          || fail "targets-ref must be a branch, tag or commit name"
+        dir="$IGN_TARGETS_DIR_INPUT"
+        case "$dir" in
+          ''|-*|/*|?:*|*\\*|*[[:space:][:cntrl:]]*) fail "targets-dir must be a non-empty relative path without whitespace or backslashes" ;;
+        esac
+        case "/$dir/" in
+          */../*|*/./*|*//*) fail "targets-dir must not contain empty, . or .. segments" ;;
+        esac
+        [ -n "${IGN_TARGETS_TOKEN:-}" ] \
+          || fail "the IGN_TARGETS_TOKEN secret is empty; targets-repository needs a read-only token for that repository"
+        echo "IGN_TARGETS_DIR=$IGN_TARGETS_CHECKOUT/${dir%/}" >> "$GITHUB_ENV"
+        echo "targets: $IGN_TARGETS_REPOSITORY@$IGN_TARGETS_REF folder $dir"
+        # <<< shared:targets-args
+        # <<< body:targets-args
+
+    - name: Checkout project
+      uses: actions/checkout@v7
+      env:
+        GIT_CONFIG_COUNT: '1'
+        GIT_CONFIG_KEY_0: core.autocrlf
+        GIT_CONFIG_VALUE_0: 'false'
+      with:
+        ref: refs/tags/${{ inputs.release }}
+        path: project
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Checkout targets
+      uses: actions/checkout@v7
+      env:
+        GIT_CONFIG_COUNT: '1'
+        GIT_CONFIG_KEY_0: core.autocrlf
+        GIT_CONFIG_VALUE_0: 'false'
+      with:
+        repository: ${{ inputs.targets-repository }}
+        ref: ${{ inputs.targets-sha }}
+        token: ${{ inputs.targets-token }}
+        path: targets
+        sparse-checkout: ${{ inputs.targets-dir }}
+        persist-credentials: false
+
+    - name: Verify targets commit
+      shell: bash
+      env:
+        GIT_CONFIG_COUNT: '1'
+        GIT_CONFIG_KEY_0: core.autocrlf
+        GIT_CONFIG_VALUE_0: 'false'
+        IGN_CHECKED_TARGETS_SHA: ${{ inputs.targets-sha }}
+      run: |
+        # >>> body:verify-targets-sha
+        set -euo pipefail
+        want="$IGN_CHECKED_TARGETS_SHA"
+        if ! [[ "$want" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::the check job did not report the targets commit it read"
+          exit 1
+        fi
+        have="$(git -C targets rev-parse HEAD)"
+        if [ "$have" != "$want" ]; then
+          echo "::error::the targets checkout is at $have, not the commit the check read ($want)"
+          exit 1
+        fi
+        # <<< body:verify-targets-sha
+
+    - name: Install ign
+      shell: bash
+      env:
+        IGN_VERSION: ${{ inputs.ign-version }}
+        IGN_RELEASE_BASE: https://github.com/TheThoughtagen/ignition-cli/releases/download
+        IGN_VERIFY_ATTESTATION: ${{ inputs.verify-attestation }}
+        GH_TOKEN: ${{ inputs.verify-attestation == 'true' && github.token || '' }}
+      run: |
+        # >>> body:install-ign
+        # >>> shared:install-ign
+        set -euo pipefail
+        tag="${IGN_VERSION}"
+        if ! [[ "$tag" =~ ^v[0-9]+(\.[0-9]+){1,2}(-[0-9A-Za-z.]+)?$ ]]; then
+          echo "::error::ign-version is not a release tag such as v1.6.0"
+          exit 1
+        fi
+        # The mode comes from IGN_VERIFY_ATTESTATION: unset means false (deploy-plan.yml and
+        # deploy-apply.yml never set it), set but empty is refused.
+        attest="${IGN_VERIFY_ATTESTATION-false}"
+        case "$attest" in
+          true|false) ;;
+          *)
+            echo "::error::verify-attestation must be exactly true or false"
+            exit 1
+            ;;
+        esac
+        if [ "$attest" = "true" ] && ! command -v gh > /dev/null 2>&1; then
+          echo "::error::verify-attestation is true but the GitHub CLI (gh) is not on PATH"
+          exit 1
+        fi
+        case "${RUNNER_OS:-}/${RUNNER_ARCH:-}" in
+          Linux/X64) target=x86_64-unknown-linux-gnu; ext=tar.gz; bin=ign ;;
+          Linux/ARM64) target=aarch64-unknown-linux-gnu; ext=tar.gz; bin=ign ;;
+          Windows/X64) target=x86_64-pc-windows-msvc; ext=zip; bin=ign.exe ;;
+          *)
+            echo "::error::no ign release asset for runner OS '${RUNNER_OS:-}' and arch '${RUNNER_ARCH:-}'"
+            exit 1
+            ;;
+        esac
+        root="$RUNNER_TEMP"
+        if [ "$RUNNER_OS" = "Windows" ]; then root="$(cygpath -u "$RUNNER_TEMP")"; fi
+        dir="$root/ign-install"
+        rm -rf "$dir"
+        mkdir -p "$dir"
+        asset="ign-${tag}-${target}.${ext}"
+        url="${IGN_RELEASE_BASE}/${tag}/${asset}"
+        curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$dir/$asset" "$url"
+        curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$dir/$asset.sha256" "$url.sha256"
+        line="$(head -n 1 "$dir/$asset.sha256" | tr -d '\r')"
+        want="${line%%[[:space:]]*}"
+        name="${line#"$want"}"
+        name="${name#"${name%%[![:space:]]*}"}"
+        name="${name#\*}"
+        if ! [[ "$want" =~ ^[0-9a-f]{64}$ ]] || [ "$name" != "$asset" ]; then
+          echo "::error::$asset.sha256 is not '<64 lowercase hex>  $asset'"
+          exit 1
+        fi
+        have="$(sha256sum "$dir/$asset" | cut -d ' ' -f 1)"
+        if [ "$have" != "$want" ]; then
+          echo "::error::checksum mismatch for $asset: published $want, downloaded $have"
+          exit 1
+        fi
+        if [ "$attest" = "true" ]; then
+          if ! gh attestation verify "$dir/$asset" --repo TheThoughtagen/ignition-cli --signer-workflow TheThoughtagen/ignition-cli/.github/workflows/release.yml --source-ref "refs/tags/$tag" --deny-self-hosted-runners; then
+            echo "::error::$asset has no build-provenance attestation from TheThoughtagen/ignition-cli's release.yml, built on a GitHub-hosted runner from refs/tags/$tag, that verifies; releases up to v1.6.0-rc.2 have none"
+            exit 1
+          fi
+          echo "verified the build-provenance attestation of $asset"
+        fi
+        # The downloaded binary must never see the token.
+        unset GH_TOKEN
+        mkdir -p "$dir/x"
+        if [ "$ext" = "tar.gz" ]; then
+          tar -xzf "$dir/$asset" -C "$dir/x"
+        elif command -v unzip > /dev/null 2>&1; then
+          rc=0
+          unzip -q "$dir/$asset" -d "$dir/x" || rc=$?
+          if [ "$rc" -gt 1 ]; then exit "$rc"; fi
+        else
+          IGN_ZIP="$(cygpath -w "$dir/$asset")"
+          IGN_DEST="$(cygpath -w "$dir/x")"
+          export IGN_ZIP IGN_DEST
+          # shellcheck disable=SC2016
+          powershell.exe -NoProfile -NonInteractive -Command 'Expand-Archive -LiteralPath $env:IGN_ZIP -DestinationPath $env:IGN_DEST -Force'
+        fi
+        bin_path="$dir/x/ign-${tag}-${target}/$bin"
+        if [ ! -f "$bin_path" ] || [ -L "$bin_path" ]; then
+          echo "::error::$asset does not contain ign-${tag}-${target}/$bin as a regular file"
+          exit 1
+        fi
+        if [ "$RUNNER_OS" != "Windows" ]; then chmod +x "$bin_path"; fi
+        "$bin_path" --version
+        echo "IGN_BIN=$bin_path" >> "$GITHUB_ENV"
+        # <<< shared:install-ign
+        # <<< body:install-ign
+
+    - name: Write ign config
+      shell: bash
+      env:
+        IGN_MASTER_PROFILE: ${{ inputs.master-profile }}
+        IGN_MASTER_URL: ${{ inputs.master-url }}
+        IGN_BACKUP_PROFILE: ${{ inputs.backup-profile }}
+        IGN_BACKUP_URL: ${{ inputs.backup-url }}
+        IGN_SSL_VERIFY: ${{ inputs.ssl-verify }}
+      run: |
+        # >>> body:write-config
+        # >>> shared:write-config
+        set -euo pipefail
+        fail() { echo "::error::$*"; exit 1; }
+        name_re='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+        url_ok() {
+          case "$1" in
+            http://*|https://*) ;;
+            *) return 1 ;;
+          esac
+          case "$1" in
+            *[[:space:][:cntrl:]\"\'\\]*) return 1 ;;
+          esac
+          return 0
+        }
+        case "$IGN_SSL_VERIFY" in
+          true|false) ;;
+          *) fail "ssl-verify must be exactly true or false" ;;
+        esac
+        for pair in MASTER BACKUP; do
+          pname="IGN_${pair}_PROFILE"
+          purl="IGN_${pair}_URL"
+          if [ -n "${!pname}" ] || [ -n "${!purl}" ]; then
+            if [ -z "${!pname}" ] || [ -z "${!purl}" ]; then
+              fail "${pair,,}-profile and ${pair,,}-url must be given together"
+            fi
+            [[ "${!pname}" =~ $name_re ]] || fail "${pair,,}-profile must match $name_re"
+            url_ok "${!purl}" || fail "${pair,,}-url must be an http(s) URL without whitespace, quotes, backslashes or control characters"
+          fi
+        done
+        if [ -n "$IGN_BACKUP_PROFILE" ] && [ "$IGN_BACKUP_PROFILE" = "$IGN_MASTER_PROFILE" ]; then
+          fail "backup-profile must differ from master-profile"
+        fi
+        root="$RUNNER_TEMP"
+        if [ "$RUNNER_OS" = "Windows" ]; then root="$(cygpath -u "$RUNNER_TEMP")"; fi
+        cfg_dir="$root/ign-config"
+        rm -rf "$cfg_dir"
+        mkdir -p "$cfg_dir"
+        cfg="$cfg_dir/config.toml"
+        : > "$cfg"
+        for pair in MASTER BACKUP; do
+          pname="IGN_${pair}_PROFILE"
+          purl="IGN_${pair}_URL"
+          if [ -n "${!pname}" ]; then
+            printf '[profiles."%s"]\nurl = "%s"\nssl_verify = %s\n\n' "${!pname}" "${!purl}" "$IGN_SSL_VERIFY" >> "$cfg"
+            echo "profile: ${!pname}"
+          fi
+        done
+        cfg_native="$cfg"
+        if [ "$RUNNER_OS" = "Windows" ]; then cfg_native="$(cygpath -w "$cfg")"; fi
+        echo "IGNITION_CLI_CONFIG=$cfg_native" >> "$GITHUB_ENV"
+        # <<< shared:write-config
+        # <<< body:write-config
+
+    - name: Run ign deploy projects --rollback-run
+      id: run
+      shell: bash
+      env:
+        GIT_CONFIG_COUNT: '1'
+        GIT_CONFIG_KEY_0: core.autocrlf
+        GIT_CONFIG_VALUE_0: 'false'
+        IGN_ENV: ${{ inputs.env }}
+        IGN_RUN_ID: ${{ inputs.run-id }}
+        IGN_REPO_DIR: ${{ inputs.repo-dir }}
+        IGN_SSH_KEY_ENV: ${{ inputs.ssh-key-env }}
+        IGN_MASTER_PROFILE: ${{ inputs.master-profile }}
+        IGN_BACKUP_PROFILE: ${{ inputs.backup-profile }}
+        IGN_SSH_KEY: ${{ inputs.ssh-key }}
+        IGN_MASTER_TOKEN: ${{ inputs.master-token }}
+        IGN_BACKUP_TOKEN: ${{ inputs.backup-token }}
+      run: |
+        # >>> body:run-rollback
+        # >>> shared:ign-env
+        set -uo pipefail
+        fail() { echo "::error::$*"; exit 1; }
+        upper() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | tr -c 'A-Z0-9' '_'; }
+        root="$RUNNER_TEMP"
+        if [ "$RUNNER_OS" = "Windows" ]; then root="$(cygpath -u "$RUNNER_TEMP")"; fi
+        [[ "$IGN_ENV" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || fail "env must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+        case "$IGN_REPO_DIR" in
+          ''|-*) fail "repo-dir must be a non-empty path that does not start with '-'" ;;
+        esac
+        for v in IGNITION_TOKEN IGNITION_USER IGNITION_PASSWORD IGNITION_PROFILE IGNITION_YES IGNITION_JSON; do
+          unset "$v"
+        done
+        while IFS= read -r v; do
+          unset "$v"
+        done < <(compgen -v IGNITION_TOKEN_ || true)
+        # The tagDelete caller pair (26-REVIEW IN-04): never taken from the
+        # runner's environment.
+        while IFS= read -r v; do
+          unset "$v"
+        done < <(compgen -v IGNITION_TAG_DELETE_ || true)
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          sysroot="$(cygpath -u "${SYSTEMROOT:-C:/Windows}")"
+          PATH="$sysroot/System32/OpenSSH:$PATH"
+          export PATH
+          ssh_ver="$(ssh -V 2>&1 || true)"
+          case "$ssh_ver" in
+            *OpenSSH_for_Windows*) ;;
+            *)
+              if [ -n "${IGN_SSH_KEY_ENV:-}" ]; then
+                fail "ssh target needs the Win32-OpenSSH client in System32\\OpenSSH; ssh -V reported a different client"
+              fi
+              echo "::warning::the Win32-OpenSSH client was not found in System32\\OpenSSH; ssh targets will fail"
+              ;;
+          esac
+        fi
+        setup_token() {
+          local profile="$1" token="$2" label="$3" var
+          if [ -z "$token" ]; then return 0; fi
+          [ -n "$profile" ] || fail "$label was provided but its profile input is empty"
+          var="IGNITION_TOKEN_$(upper "$profile")"
+          export "$var=$token"
+        }
+        if [ -n "${IGN_MASTER_PROFILE:-}" ] && [ -n "${IGN_BACKUP_PROFILE:-}" ] \
+          && [ "$(upper "$IGN_MASTER_PROFILE")" = "$(upper "$IGN_BACKUP_PROFILE")" ]; then
+          fail "master-profile and backup-profile map to the same IGNITION_TOKEN_ variable"
+        fi
+        setup_token "${IGN_MASTER_PROFILE:-}" "${IGN_MASTER_TOKEN:-}" IGN_MASTER_TOKEN
+        setup_token "${IGN_BACKUP_PROFILE:-}" "${IGN_BACKUP_TOKEN:-}" IGN_BACKUP_TOKEN
+        if [ -n "${IGN_SSH_KEY:-}" ] && [ -z "${IGN_SSH_KEY_ENV:-}" ]; then
+          fail "IGN_SSH_KEY was provided but the ssh-key-env input is empty"
+        fi
+        if [ -n "${IGN_SSH_KEY_ENV:-}" ]; then
+          [[ "$IGN_SSH_KEY_ENV" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || fail "ssh-key-env must be an environment variable name"
+          case "$IGN_SSH_KEY_ENV" in
+            PATH|HOME|BASH_ENV|ENV|IFS|SHELLOPTS|PS4|CDPATH|GITHUB_*|RUNNER_*|ACTIONS_*|IGNITION_*|IGN_*|LD_*|DYLD_*)
+              fail "ssh-key-env names a reserved environment variable"
+              ;;
+          esac
+          [ -n "${IGN_SSH_KEY:-}" ] || fail "ssh-key-env is set but the IGN_SSH_KEY secret is empty"
+          export "$IGN_SSH_KEY_ENV=$IGN_SSH_KEY"
+        fi
+        unset IGN_MASTER_TOKEN IGN_BACKUP_TOKEN IGN_SSH_KEY
+        out="$root/ign-out"
+        rm -rf "$out"
+        mkdir -p "$out"
+        # <<< shared:ign-env
+        # The run id again, where it becomes an argument of ign (RunId::generate_at in
+        # crates/ignition-core/src/deploy/apply/run_store.rs mints the shape).
+        [[ "$IGN_RUN_ID" =~ ^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$ ]] \
+          || fail "the run-id input is not an ign run id such as 20261015T142233Z-a1b2c3; nothing was undone"
+        case "$IGN_REPO_DIR" in
+          /*|?:*|*\\*) fail "repo-dir must be a relative path inside the project checkout" ;;
+        esac
+        case "/$IGN_REPO_DIR/" in
+          */../*) fail "repo-dir must be a relative path inside the project checkout" ;;
+        esac
+        master_var="IGNITION_TOKEN_$(upper "${IGN_MASTER_PROFILE:-}")"
+        if [ -z "${IGN_MASTER_PROFILE:-}" ] || [ -z "${!master_var:-}" ]; then
+          fail "the master-token input is empty or master-profile is not set; the undo needs a write token for the master"
+        fi
+        if [ -z "${IGN_TARGETS_DIR:-}" ] || [ ! -d "$IGN_TARGETS_DIR" ] || [ -L "$IGN_TARGETS_DIR" ]; then
+          fail "the targets checkout has no folder at targets-dir"
+        fi
+        if ! command -v git > /dev/null 2>&1; then
+          fail "git is required on PATH: deploy projects checks that .ign/ is git-ignored"
+        fi
+        repo="project/$IGN_REPO_DIR"
+        # An undo always owns tags (ign refuses a project that lists no tag_providers), so on a
+        # target that declares nodes.backup it opens a read session on the backup's profile
+        # before it runs. Without the backup inputs that profile does not exist, so stop here,
+        # before ign runs.
+        target_file="$IGN_TARGETS_DIR/targets/$IGN_ENV.yaml"
+        if [ -z "${IGN_BACKUP_PROFILE:-}" ] && [ -f "$target_file" ]; then
+          declared="$(awk '
+            /^[[:space:]]*(#|$)/ { next }
+            /^[^[:space:]]/ {
+              inn = 0
+              if ($0 ~ /^"?nodes"?[[:space:]]*:/) {
+                rest = $0
+                sub(/^[^:]*:[[:space:]]*/, "", rest)
+                sub(/(^|[[:space:]]+)#.*$/, "", rest)
+                if (rest == "") { inn = 1; ind = -1 }
+                else if (rest ~ /(^|[{,[:space:]])"?backup"?[[:space:]]*:[[:space:]]*[^[:space:],}~]/ && rest !~ /backup"?[[:space:]]*:[[:space:]]*(null|Null|NULL|~)[[:space:]]*[,}]/) found = 1
+              }
+              next
+            }
+            inn {
+              match($0, /^[[:space:]]*/)
+              if (ind < 0) ind = RLENGTH
+              if (RLENGTH == ind && $0 ~ /^[[:space:]]*"?backup"?[[:space:]]*:/) {
+                v = $0
+                sub(/^[^:]*:[[:space:]]*/, "", v)
+                sub(/[[:space:]]+#.*$/, "", v)
+                if (v !~ /^(null|Null|NULL|~)$/) found = 1
+              }
+            }
+            END { print (found ? "yes" : "no") }
+          ' "$target_file")"
+          if [ "$declared" = "yes" ]; then
+            fail "targets/$IGN_ENV.yaml declares nodes.backup, so the undo reads the backup; pass backup-profile (the profile nodes.backup names), backup-url and backup-token (the approving environment's IGN_BACKUP_TOKEN secret); nothing was undone"
+          fi
+        fi
+        # The stage step takes only what ign writes after this point.
+        touch "$out/.rollback-start"
+        set +e
+        "$IGN_BIN" deploy projects --env "$IGN_ENV" --rollback-run "$IGN_RUN_ID" \
+          --repo "$repo" --targets "$IGN_TARGETS_DIR" \
+          --yes --json \
+          > "$out/rollback.stdout.json" 2> "$out/rollback.stderr.json"
+        rc=$?
+        set -e
+        echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
+        exit 0
+        # <<< body:run-rollback
+
+    - name: Stage rollback records
+      id: stage
+      if: always()
+      shell: bash
+      env:
+        IGN_REPO_DIR: ${{ inputs.repo-dir }}
+      run: |
+        # >>> body:stage
+        # The artifact holds exactly: the undo's own run.json, result.json and events.ndjson,
+        # under rollback-run/, and ign's two envelopes at the root. Files are copied by name,
+        # never a tree: the run directory can also hold pre-images and exports.
+        set -euo pipefail
+        fail() { echo "::error::$*"; exit 1; }
+        # RunId::generate_at in crates/ignition-core/src/deploy/apply/run_store.rs mints every
+        # run id (the undo's own too): six lowercase hex characters after the timestamp.
+        id_re='^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$'
+        root="$RUNNER_TEMP"
+        if [ "$RUNNER_OS" = "Windows" ]; then root="$(cygpath -u "$RUNNER_TEMP")"; fi
+        out="$root/ign-out"
+        art="$root/ign-artifacts"
+        # A refusal, a failed copy, anything that makes this step exit non-zero removes
+        # the staging directory first: what is left on disk is never a partial artifact.
+        trap 'rc=$?; if [ "$rc" -ne 0 ]; then rm -rf "$art"; fi' EXIT
+        rm -rf "$art"
+        mkdir -p "$art"
+        marker="$out/.rollback-start"
+        base="project/$IGN_REPO_DIR/.ign/deploy"
+        run_dir=""
+        if [ -f "$marker" ] && [ -d "$base" ] && [ ! -L "$base" ]; then
+          dirs=()
+          while IFS= read -r -d '' d; do
+            dirs+=("$d")
+          done < <(find "$base" -mindepth 2 -maxdepth 2 -type d -newer "$marker" -print0)
+          if [ "${#dirs[@]}" -gt 1 ]; then
+            printf '%s\n' "${dirs[@]}"
+            fail "refusing to upload: the undo left more than one run directory"
+          fi
+          if [ "${#dirs[@]}" -eq 1 ]; then run_dir="${dirs[0]}"; fi
+        fi
+        if [ -n "$run_dir" ]; then
+          rid="$(basename "$run_dir")"
+          [[ "$rid" =~ $id_re ]] || fail "refusing to upload: the run directory's name is not a run id"
+          mkdir -p "$art/rollback-run"
+          for f in run.json result.json events.ndjson; do
+            if [ -f "$run_dir/$f" ] && [ ! -L "$run_dir/$f" ]; then cp "$run_dir/$f" "$art/rollback-run/$f"; fi
+          done
+        fi
+        for f in rollback.stdout.json rollback.stderr.json; do
+          if [ -f "$out/$f" ] && [ ! -L "$out/$f" ]; then cp "$out/$f" "$art/$f"; fi
+        done
+        bad="$(find "$art" -mindepth 1 ! -type d ! -type f -print)"
+        while IFS= read -r -d '' f; do
+          rel="${f#"$art"/}"
+          case "$rel" in
+            rollback.stdout.json|rollback.stderr.json|rollback-run/run.json|rollback-run/result.json|rollback-run/events.ndjson) ;;
+            *) bad="$bad"$'\n'"$rel" ;;
+          esac
+        done < <(find "$art" -mindepth 1 -type f -print0)
+        if [ -n "$bad" ]; then
+          echo "::error::refusing to upload: unexpected entries in the artifact staging directory"
+          echo "$bad"
+          exit 1
+        fi
+        find "$art" -type f
+        # <<< body:stage
+
+    - name: Upload rollback records
+      if: always() && steps.stage.outcome == 'success'
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ steps.artifact.outputs.name }}
+        path: ${{ runner.temp }}/ign-artifacts
+        if-no-files-found: warn
+
+    - name: Report rollback
+      id: report
+      if: always()
+      uses: actions/github-script@v9
+      env:
+        IGN_ENV: ${{ inputs.env }}
+        IGN_RUN_ID: ${{ inputs.run-id }}
+        IGN_RELEASE: ${{ inputs.release }}
+        IGN_EXIT: ${{ steps.run.outputs.exit_code }}
+        IGN_STAGE: ${{ steps.stage.outcome }}
+        IGN_ARTIFACT: ${{ steps.artifact.outputs.name || format('ign-rollback-{0}-{1}-{2}', inputs.env, github.run_id, github.run_attempt) }}
+      with:
+        script: |
+          // >>> body:rollback-report
+          const fs = require('fs');
+          const path = require('path');
+          const env = process.env;
+          const outDir = path.join(env.RUNNER_TEMP || '', 'ign-out');
+          const readOut = (name) => {
+            try { return fs.readFileSync(path.join(outDir, name), 'utf8'); } catch (e) { return ''; }
+          };
+          const str = (v) => (v === undefined || v === null ? '' : String(v));
+          const code = (v) => '`' + str(v).replace(/`/g, "'") + '`';
+          const fence = (text) => ['```text', str(text).replace(/```/g, "'''"), '```'].join('\n');
+          const parseEnvelope = (text) => {
+            const t = str(text).trim();
+            if (!t) return null;
+            try { return JSON.parse(t); } catch (e) { /* fall through */ }
+            const lines = t.split('\n');
+            const i = lines.findIndex((l) => l.startsWith('{'));
+            if (i < 0) return null;
+            try { return JSON.parse(lines.slice(i).join('\n')); } catch (e) { return null; }
+          };
+          const list = (v) => (Array.isArray(v) ? v : []);
+          // A value that came out of ign's JSON (a message, a code) is untrusted data: kept
+          // as a string, never passed to a shell, and flattened to one capped line, so it
+          // cannot add markdown, a log command or a second output line. core.setOutput
+          // writes it to $GITHUB_OUTPUT with a random delimiter, and core.setFailed and
+          // core.warning escape their text, so nothing here needs a second round of escaping.
+          const flat = (v) => str(v).replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g, ' ').replace(/ {2,}/g, ' ').trim().slice(0, 2000);
+          const oneLine = (v) => flat(v).replace(/`/g, "'").slice(0, 300);
+
+          const person = 'a person must recover';
+          // The error codes whose stderr message is the recovery text: what is left to put back
+          // by hand, or the run whose journal is on the host. Every code is a CoreError code
+          // (crates/ignition-core/src/error.rs), exit 6.
+          const recoveryCodes = ['rollback_failed', 'deploy_run_invalid', 'deploy_journal_present'];
+
+          // Pure classification of one undo, from the exit code plus the envelopes exactly as
+          // ign emits them. A verified undo ends exit 6 with a success envelope whose data is
+          // the verdict (ok false, slug deploy_rolled_back, outcome rolled_back or
+          // tags_rolled_back), as an automatic rollback does; it is the only green result.
+          const classify = (exitText, stdoutText, stderrText, o) => {
+            const exitRaw = str(exitText).trim();
+            const so = parseEnvelope(stdoutText);
+            const se = parseEnvelope(stderrText);
+            const data = so && so.ok === true && so.data && typeof so.data === 'object' ? so.data : null;
+            const err = se && se.error && typeof se.error === 'object' ? se.error : null;
+            const errDetails = () => {
+              const d = [];
+              if (err && err.message) d.push(str(err.message));
+              if (err && err.hint) d.push('hint: ' + str(err.hint));
+              return d;
+            };
+            const prefix = 'ign deploy projects --rollback-run: ' + o.envName + ' run ' + o.runId;
+            const result = (ok, kind, headline, details) => ({ ok, kind, headline, details: details || [], recovery: '', data });
+            const failed = (kind, what, details) => result(false, kind, prefix + ' ' + what + '; ' + person, details);
+
+            if (exitRaw === '' || !/^[0-9]+$/.test(exitRaw)) {
+              if (!o.started) {
+                return failed('not_started', 'did not start: a step before ign failed (see the job log), so nothing was undone and the gateway was not touched; fix that and run the undo again', []);
+              }
+              return failed('not_finished', 'did not finish (the run step was cancelled or failed before ign returned), so the gateway may be partly restored: check it and the host journal before running anything else', []);
+            }
+            if (exitRaw === '6' && data && data.ok === false && data.slug === 'deploy_rolled_back' && ['rolled_back', 'tags_rolled_back'].includes(data.outcome)) {
+              return result(true, data.outcome,
+                prefix + ' undone and verified (' + data.outcome + '): the pre-image of that run is back on the gateway', []);
+            }
+            if (exitRaw === '6' && err && recoveryCodes.includes(err.code)) {
+              const says = {
+                rollback_failed: 'rollback_failed: the undo did not finish, so the gateway is partly restored; do not re-run this workflow with the same inputs before what is left is put back by hand',
+                deploy_run_invalid: 'deploy_run_invalid: the gateway host holds no usable copy of that run (it keeps the pre-image of the latest tag-owning run of the project only), so the undo did not start',
+                deploy_journal_present: 'deploy_journal_present: the host journal belongs to another run, so the undo did not start; the recovery text names the run to undo',
+              }[err.code];
+              return Object.assign(failed(err.code, says, errDetails()), { recovery: flat(err.message) });
+            }
+            if (exitRaw === '6' && err && err.code === 'deploy_preflight_failed') {
+              const checks = [];
+              for (const line of str(err.message).split('\n')) {
+                const m = /^ {2}(\S+): (.*)$/.exec(line);
+                if (m) checks.push(m[1]);
+              }
+              return failed('preflight_failed', 'was refused by preflight (failed checks: ' + (checks.map(oneLine).join(', ') || 'unknown') + '), so the undo did not start', errDetails());
+            }
+            if (exitRaw === '6' && data) {
+              return failed('unexpected', 'ended ' + oneLine(data.outcome) + ' (' + oneLine(data.slug) + '), which is not a verified undo', [str(stdoutText).trim().slice(0, 2000)]);
+            }
+            if (exitRaw === '0') {
+              return failed('unexpected', 'exited 0, which an undo never does, so its result is not known to be an undo', [str(stdoutText).trim().slice(0, 2000)]);
+            }
+            if (exitRaw === '2') {
+              return failed('refused', 'was refused (exit 2' + (err && err.code ? ', ' + oneLine(err.code) : '') + '), so the undo did not start',
+                err ? errDetails() : [str(stderrText).trim().split('\n').slice(-40).join('\n')]);
+            }
+            if (err) {
+              return failed('error', 'failed (exit ' + exitRaw + ', ' + oneLine(err.code) + '), so the gateway may be partly restored', errDetails());
+            }
+            return failed('unparsed', 'failed (exit ' + exitRaw + ') with no parsable error envelope, so the gateway may be partly restored',
+              [str(stderrText).trim().split('\n').slice(-40).join('\n') || '(stderr was empty)']);
+          };
+
+          const envName = str(env.IGN_ENV);
+          const runId = str(env.IGN_RUN_ID);
+          // The stage step's outcome. A stage that refused or failed removed its staging
+          // directory and nothing was uploaded; that never makes a verified undo red, because
+          // the gateway is restored, but it is said.
+          const staged = str(env.IGN_STAGE) === 'success';
+          const started = fs.existsSync(path.join(outDir, '.rollback-start'));
+          const r = classify(env.IGN_EXIT, readOut('rollback.stdout.json'), readOut('rollback.stderr.json'), {
+            envName, runId, started,
+          });
+          const runUrl = context.serverUrl + '/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.runId;
+          const d = r.data || {};
+
+          const lines = ['## ' + r.headline, ''];
+          const facts = [
+            ['env', envName],
+            ['gateway', d.gateway],
+            ['project', d.project],
+            ['release checked out', env.IGN_RELEASE],
+            ['run undone', runId],
+            ['undo run_id', d.run_id],
+            ['undo run_dir', d.run_dir],
+            ['outcome', d.outcome || r.kind],
+            ['tags rollback cause', d.tags && d.tags.rollback && d.tags.rollback.cause],
+            ['backup converged', d.tags && d.tags.backup ? JSON.stringify(d.tags.backup.converged) : ''],
+          ];
+          lines.push('| fact | value |', '| --- | --- |');
+          for (const [k, v] of facts) {
+            lines.push('| ' + k + ' | ' + (str(v) === '' ? '' : code(v)) + ' |');
+          }
+          lines.push('');
+          if (r.details.length > 0) lines.push(fence(r.details.join('\n')), '');
+          if (r.recovery !== '') lines.push('Recovery: ' + fence(r.recovery), '');
+          const warnings = list(d.warnings);
+          if (warnings.length > 0) {
+            lines.push('Warnings:', '');
+            for (const w of warnings) {
+              lines.push('- ' + str(w).replace(/\r?\n/g, ' '));
+              core.warning(oneLine(w));
+            }
+            lines.push('');
+          }
+          if (staged) {
+            lines.push('Artifact ' + code(env.IGN_ARTIFACT) + ' holds the undo\'s run.json, result.json and events.ndjson and the two envelopes; it never holds a pre-image.', '');
+          } else {
+            lines.push('Staging the run files failed, so nothing was uploaded and ' + code(env.IGN_ARTIFACT) + ' does not exist.', '');
+            core.warning('the rollback records were not uploaded: the stage step did not succeed');
+          }
+          lines.push('[run](' + runUrl + ')');
+          await core.summary.addRaw(lines.join('\n')).write();
+
+          core.setOutput('outcome', r.kind);
+          core.setOutput('recovery', r.recovery);
+          if (!r.ok) core.setFailed(r.headline);
+          // <<< body:rollback-report
