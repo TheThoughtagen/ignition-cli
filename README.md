@@ -7299,12 +7299,18 @@ record in the artifact. A red rehearsal (exit 6, `data.slug`
 `deploy_rehearsal_red`) fails the job with the headline `rehearsal red at
 <failed_at>` after the artifact is uploaded; its outputs are still set (verdict
 `red`, `failed_at`) for a later job that always runs, and an apply that names
-its record is refused `rehearsal_stale`. Any other failure says that the
+its record is refused `rehearsal_stale`. The upload runs only after a clean
+stage (`steps.stage.outcome == 'success'`), whatever the verdict. A stage that
+refuses, or fails in any other way, removes its staging directory, so nothing
+is uploaded, and the report then sets no `verdict` and no `rehearsal_id` and
+fails the job: a refused or partial staging directory never becomes an
+artifact the apply job could trust. Any other failure says that the
 production gateway was not written.
 
 **The artifact.** `ign-rehearsal-<env>[-<suffix>]-<run id>-<attempt>` (the
 output `artifact_name`) holds these files and nothing else; the stage step
-fails, and nothing is uploaded, when anything else is in the staging directory:
+fails, removes the staging directory, and nothing is uploaded, when anything
+else is in it:
 
 - `deploy/<gateway>/rehearsals/<rehearsal id>.json`, the record, at the path
   `ign` wrote it below `.ign/`;

@@ -500,6 +500,7 @@ runs:
         # <<< body:run-rehearse
 
     - name: Stage rehearsal record
+      id: stage
       if: always()
       shell: bash
       env:
@@ -523,6 +524,9 @@ runs:
         if [ "$RUNNER_OS" = "Windows" ]; then root="$(cygpath -u "$RUNNER_TEMP")"; fi
         out="$root/ign-out"
         art="$root/ign-artifacts"
+        # A refusal, a failed copy, anything that makes this step exit non-zero removes
+        # the staging directory first: what is left on disk is never a partial artifact.
+        trap 'rc=$?; if [ "$rc" -ne 0 ]; then rm -rf "$art"; fi' EXIT
         rm -rf "$art"
         mkdir -p "$art"
         marker="$out/.rehearse-start"
@@ -590,7 +594,7 @@ runs:
         # <<< body:stage
 
     - name: Upload rehearsal record
-      if: always()
+      if: always() && steps.stage.outcome == 'success'
       uses: actions/upload-artifact@v7
       with:
         name: ${{ steps.artifact.outputs.name }}
@@ -606,6 +610,7 @@ runs:
         IGN_REHEARSAL_ENV: ${{ inputs.rehearsal-env }}
         IGN_RELEASE: ${{ inputs.release }}
         IGN_EXIT: ${{ steps.run.outputs.exit_code }}
+        IGN_STAGE: ${{ steps.stage.outcome }}
         IGN_ARTIFACT: ${{ steps.artifact.outputs.name }}
       with:
         script: |
@@ -641,6 +646,9 @@ runs:
           const rehearsalEnv = str(env.IGN_REHEARSAL_ENV);
           const release = str(env.IGN_RELEASE);
           const exitRaw = str(env.IGN_EXIT).trim();
+          // The stage step's outcome. A stage that refused or failed removed its staging
+          // directory and nothing was uploaded: no green verdict and no id are offered then.
+          const staged = str(env.IGN_STAGE) === 'success';
           const so = parseEnvelope(readOut('rehearse.stdout.json'));
           const se = parseEnvelope(readOut('rehearse.stderr.json'));
           // A rehearsal that ran to a defined end is a success envelope, green or red; the
@@ -665,8 +673,9 @@ runs:
             return false;
           })();
           const green = exitRaw === '0' && d !== null && d.ok === true && verdict === 'green' && id !== '' && tagsSha !== '';
-          const ok = green && recordStaged;
-          const red = exitRaw === '6' && d !== null && d.ok === false && d.slug === 'deploy_rehearsal_red' && verdict === 'red' && id !== '';
+          const ok = green && staged && recordStaged;
+          const redShape = exitRaw === '6' && d !== null && d.ok === false && d.slug === 'deploy_rehearsal_red' && verdict === 'red' && id !== '';
+          const red = staged && redShape;
           const prefix = 'ign deploy projects --rehearse: ' + envName + ' on ' + rehearsalEnv + ' ' + release;
           const runUrl = context.serverUrl + '/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.runId;
 
@@ -676,6 +685,9 @@ runs:
             headline = 'rehearsal green: ' + prefix;
           } else if (red) {
             headline = 'rehearsal red at ' + (failedAt !== '' ? failedAt : 'an unknown step');
+          } else if (!staged && (green || redShape)) {
+            headline = (redShape ? 'rehearsal red at ' + (failedAt !== '' ? failedAt : 'an unknown step') + '; ' : prefix + ' ') +
+              'staging the rehearsal record failed, so nothing was uploaded and no rehearsal id is offered';
           } else if (green) {
             headline = prefix + ' is green but its record is not in the artifact at deploy/<gateway>/rehearsals/' + id + '.json; the apply cannot use it';
           } else if (exitRaw === '' || !/^[0-9]+$/.test(exitRaw)) {
@@ -727,6 +739,8 @@ runs:
               if (rollback.detail) why.push('rollback: ' + str(rollback.detail));
               if (why.length > 0) lines.push(fence(why.join('\n')), '');
               lines.push('The record is written and red, so an apply that names it is refused ' + code('rehearsal_stale') + '. Nothing was written to the production gateway.', '');
+            } else if (!staged) {
+              lines.push('Staging the record failed: the artifact was not uploaded, so ' + code(env.IGN_ARTIFACT) + ' does not exist and nothing here can be handed to the apply.', '');
             } else if (ok) {
               lines.push('Pass ' + code(id) + ' as ' + code('rehearsal-id') + ' and this artifact\'s directory as ' + code('rehearsal-artifact') + ' to the apply action.', '');
             }

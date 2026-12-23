@@ -5282,6 +5282,76 @@ fn rehearse_action_uploads_only_the_record_and_run_files() {
     );
 }
 
+/// A refused or failed stage never becomes an artifact. The stage step has an
+/// id; the upload runs only when that step succeeded (and on every other
+/// outcome of the ign step, a red rehearsal included); the stage step removes
+/// its staging directory on every non-zero exit; and the report step sets
+/// `verdict` green or a `rehearsal_id` only for a clean stage.
+#[test]
+fn rehearse_action_never_uploads_a_refused_staging_dir() {
+    let text = repo_file(REHEARSE_ACTION);
+    let steps = steps_of(&text);
+
+    let stage = step_named(&steps, "Stage rehearsal record");
+    assert!(stage.contains("id: stage"), "{stage}");
+    let code = code_of(&run_block(stage).expect("the stage step runs a script"));
+    // Whatever makes the step exit non-zero (a refusal, a failed copy, a
+    // failed command under `set -e`) removes the staging directory first.
+    let art_set = code
+        .find("art=\"$root/ign-artifacts\"")
+        .expect("the staging directory");
+    let trap = code
+        .find("trap 'rc=$?; if [ \"$rc\" -ne 0 ]; then rm -rf \"$art\"; fi' EXIT")
+        .expect("the stage step removes its staging directory when it fails");
+    let first_use = code
+        .find("mkdir -p \"$art\"")
+        .expect("the staging directory is created");
+    assert!(
+        art_set < trap && trap < first_use,
+        "the trap is set before the directory is created"
+    );
+
+    // The upload: only after a clean stage, and for nothing else.
+    let upload = step_named(&steps, "Upload rehearsal record");
+    assert!(
+        upload.contains("\n      if: always() && steps.stage.outcome == 'success'\n"),
+        "the upload runs only when the stage step succeeded: {upload}"
+    );
+    assert!(
+        !upload.contains("steps.run.") && !upload.contains("exit_code"),
+        "the upload does not look at the rehearsal's own verdict, so a red one still uploads: {upload}"
+    );
+
+    // The report: the stage outcome gates the green verdict and the id.
+    let report = step_named(&steps, "Report rehearsal");
+    assert!(
+        report.contains("IGN_STAGE: ${{ steps.stage.outcome }}"),
+        "{report}"
+    );
+    let script = report
+        .split("script: |\n")
+        .nth(1)
+        .expect("the report holds a script");
+    for needle in [
+        "const staged = str(env.IGN_STAGE) === 'success';",
+        "const ok = green && staged && recordStaged;",
+        "const red = staged && redShape;",
+        "core.setOutput('rehearsal_id', (ok || red) ? id : '');",
+        "core.setOutput('verdict', (ok || red) ? verdict : '');",
+        "staging the rehearsal record failed",
+    ] {
+        assert!(script.contains(needle), "the report lacks {needle:?}");
+    }
+    // Nothing else sets those two outputs.
+    for name in ["rehearsal_id", "verdict"] {
+        assert_eq!(
+            script.matches(&format!("core.setOutput('{name}'")).count(),
+            1,
+            "{name} is set in one place"
+        );
+    }
+}
+
 /// A red rehearsal (`data.ok: false`, `deploy_rehearsal_red`, exit 6) fails
 /// the job with `rehearsal red at <failed_at>`, after the artifact is
 /// uploaded; a green one needs exit 0, `data.ok` true and the verdict `green`.
@@ -5487,6 +5557,8 @@ fn readme_documents_the_rehearse_action() {
         "rehearse.stdout.json",
         "rehearse.stderr.json",
         "rehearsal red at <failed_at>",
+        "steps.stage.outcome == 'success'",
+        "removes its staging directory",
         "rehearsal-id",
         "rehearsal-artifact",
     ] {
