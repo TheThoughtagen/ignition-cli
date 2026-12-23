@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use common::fake_projects::{FakeHandshake, FakeProjects, FakeTagDeleteRoute, ForbidProjectWrites};
+use common::git_fixture::{provider_files, tag_tree};
 use ignition_core::actions::deploy_projects::{
     DeployProjectsResult, LoadedProject, NoProjectsObserver, ProjectGateway, ProjectOutcome,
     ProjectsInput, ProjectsPrepared, ProjectsRunOptions, ProjectsSurfaces, TagDeleteSurface,
@@ -23,6 +24,7 @@ use ignition_core::deploy::apply::host::ApplyHost;
 use ignition_core::deploy::apply::preflight::DesignersPolicy;
 use ignition_core::deploy::pair::BackupPolicy;
 use ignition_core::deploy::projects::{ProjectAction, ReleaseRecord};
+use ignition_core::deploy::release_drift::DriftStatus;
 use ignition_core::deploy::tag_converge::BackupTags;
 use ignition_core::deploy::tag_delete::TagDeleteRoute;
 use ignition_core::deploy::tag_record::TagRecord;
@@ -90,6 +92,7 @@ impl Checkout {
             release: "v1.0.0".to_string(),
             allow_downgrade: false,
             allow_first_change: None,
+            allow_release_drift: None,
             discard_gateway_changes: None,
             allow_git_sync_hazards: None,
             allow_destructive: false,
@@ -162,6 +165,27 @@ impl Checkout {
             groups: Vec::new(),
         };
         put(&self.data, TAG_RECORD_REL, &record.to_bytes());
+    }
+
+    /// The gateway holds `tree` because v0.9.0, the recorded release, left it
+    /// there: set it live, and tag v0.9.0 with the same nodes.
+    fn deployed_tags(&self, gateway: &FakeProjects, tree: Value) {
+        self.previous_release(&provider_files(&tree, PROVIDER));
+        gateway.set_tag_tree(PROVIDER, tree);
+    }
+
+    /// The git tag `v0.9.0` ([`importing`]'s recorded release) in the
+    /// checkout: the project with the older code and these tag files.
+    fn previous_release(&self, tags: &[(String, Vec<u8>)]) {
+        let project = members(CODE_V2);
+        tag_tree(
+            &self.repo,
+            "v0.9.0",
+            project
+                .iter()
+                .map(|(rel, bytes)| (*rel, &bytes[..]))
+                .chain(tags.iter().map(|(rel, bytes)| (rel.as_str(), &bytes[..]))),
+        );
     }
 }
 
@@ -664,23 +688,24 @@ async fn instance_parameters_are_config() {
     );
     let gateway = FakeProjects::new()
         .with_project(PROJECT, None, false, &members(CODE_V1))
-        .with_tag_tree(
-            PROVIDER,
-            json!({"name":"","tagType":"Provider","tags":[
-                {"name":"_types_","tagType":"Folder"},
-                {"name":"Line1","tagType":"Folder","tags":[
-                    {"name":"Pump","tagType":"UdtInstance","typeId":"Ty",
-                     "parameters":{"P1":{"dataType":"Integer","value":8}},
-                     "tags":[{"name":"M1","tagType":"AtomicTag","value":5}]}
-                ]}
-            ]}),
-        );
+        .with_tag_tree(PROVIDER, live_tree());
+    repo.deployed_tags(
+        &gateway,
+        json!({"name":"","tagType":"Provider","tags":[
+            {"name":"_types_","tagType":"Folder"},
+            {"name":"Line1","tagType":"Folder","tags":[
+                {"name":"Pump","tagType":"UdtInstance","typeId":"Ty",
+                 "parameters":{"P1":{"dataType":"Integer","value":8}},
+                 "tags":[{"name":"M1","tagType":"AtomicTag","value":5}]}
+            ]}
+        ]}),
+    );
     let sha = load_project(&repo.input())
         .expect("loads")
         .artifact
         .digest
         .sha256;
-    repo.record("v1.0.0", &sha);
+    repo.record("v0.9.0", &sha);
     repo.tag_record(PROJECT, &["Line1", "Line1/Pump"]);
 
     let checked = check(&repo, &gateway).await;
@@ -1211,8 +1236,8 @@ async fn removal_planned_from_the_record_and_refused() {
     let repo = checkout(&[PROVIDER]);
     repo.tag("Line1/Keep", KEEP);
     let gateway = importing(&repo, FakeProjects::new()).await;
-    gateway.set_tag_tree(
-        PROVIDER,
+    repo.deployed_tags(
+        &gateway,
         live_line1(json!([
             keep_live("Keep"),
             keep_live("Old"),
@@ -1269,6 +1294,169 @@ async fn removal_planned_from_the_record_and_refused() {
         gateway.call_log()
     );
     assert!(!repo.repo.join(".ign").exists(), "no run directory");
+}
+
+/// An opc tag of the owned provider reading `item`, holding `value`.
+fn opc(item: &str, value: i64) -> Value {
+    json!({"name":"Level","tagType":"AtomicTag","dataType":"Int4","valueSource":"opc",
+           "opcServer":"Srv","opcItemPath":item,"value":value})
+}
+
+/// The native file of [`opc`]: no `name`, which the path carries.
+fn opc_file(item: &str, value: i64) -> String {
+    let mut node = opc(item, value);
+    node.as_object_mut().expect("an object").remove("name");
+    node.to_string()
+}
+
+/// A checkout whose `Line1/Level` reads `ns=1;s=new`, over the recorded
+/// v0.9.0 in which it reads `ns=1;s=old`, and a gateway holding `live`.
+async fn level_release(live: Value) -> (Checkout, FakeProjects) {
+    let repo = checkout(&[PROVIDER]);
+    repo.tag("Line1/Level", &opc_file("ns=1;s=new", 1));
+    let gateway = importing(&repo, FakeProjects::new()).await;
+    gateway.set_tag_tree(PROVIDER, live_line1(json!([live])));
+    repo.tag_record(PROJECT, &["Line1", "Line1/Level"]);
+    repo.previous_release(&provider_files(
+        &live_line1(json!([opc("ns=1;s=old", 1)])),
+        PROVIDER,
+    ));
+    (repo, gateway)
+}
+
+/// R2: a tag a release holds whose live configuration is neither release's
+/// was changed on the gateway. Refused before anything is written.
+#[tokio::test]
+async fn release_drift_refuses_a_tag_equal_to_neither() {
+    let (repo, gateway) = level_release(opc("ns=1;s=edited", 1)).await;
+    let err = plan(&repo, &gateway).await.expect_err("drift refuses");
+    match &err {
+        CoreError::DestructiveChangeRefused { gate, keys, count } => {
+            assert_eq!(gate, "release_drift");
+            assert_eq!(keys, &["tag:PlantA/Line1/Level"]);
+            assert_eq!(*count, 1);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(gateway.tag_import_calls().is_empty());
+    assert!(!repo.repo.join(".ign").exists(), "no run directory");
+
+    let mut input = repo.input();
+    input.allow_release_drift = Some("rework it later".to_string());
+    let result = plan_with(&repo, &input, &gateway, Seams::default())
+        .await
+        .expect("the reason passes the gate")
+        .1
+        .into_check_result();
+    assert_eq!(result.release_drift.status, DriftStatus::Found);
+    assert_eq!(result.release_drift.tags, ["PlantA/Line1/Level"]);
+    assert_eq!(result.release_drift.tags_count, 1);
+    assert_eq!(result.release_drift.files_count, 0);
+}
+
+/// A runtime value is no configuration: the live tag is v0.9.0's with
+/// another value.
+#[tokio::test]
+async fn release_drift_ignores_a_tag_value_change() {
+    let (repo, gateway) = level_release(opc("ns=1;s=old", 42)).await;
+    let result = check(&repo, &gateway).await;
+    assert_eq!(result.release_drift.status, DriftStatus::None);
+    assert_eq!(result.release_drift.tags_count, 0);
+    assert_eq!(
+        result.tags.as_ref().expect("data.tags").changed_count,
+        1,
+        "the deploy changes it"
+    );
+}
+
+/// R2: a tag the new release drops is compared too: the deploy would delete
+/// the edit. One in neither release is left alone by the deploy.
+#[tokio::test]
+async fn release_drift_covers_a_removed_tag_and_not_a_foreign_one() {
+    let (repo, gateway) = level_release(opc("ns=1;s=edited", 1)).await;
+    std::fs::remove_file(repo.repo.join("tags/PlantA/Line1/Level.json")).expect("rm");
+    repo.tag("Line1/Keep", KEEP);
+    let err = plan(&repo, &gateway).await.expect_err("drift refuses");
+    match &err {
+        CoreError::DestructiveChangeRefused { gate, keys, .. } => {
+            assert_eq!(gate, "release_drift");
+            assert_eq!(keys, &["tag:PlantA/Line1/Level"]);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    gateway.set_tag_tree(
+        PROVIDER,
+        live_line1(json!([opc("ns=1;s=old", 1), keep_live("LiveOnly")])),
+    );
+    let result = check(&repo, &gateway).await;
+    assert_eq!(result.release_drift.status, DriftStatus::None);
+}
+
+/// A live tag only the previous release holds, which the provider's record
+/// does not list, is left alone by the deploy: it is no drift, also when
+/// another tag made the check read that release.
+#[tokio::test]
+async fn release_drift_leaves_an_unrecorded_previous_only_tag_alone() {
+    let gone = |item: &str| {
+        let mut node = opc(item, 1);
+        node["name"] = json!("Gone");
+        node
+    };
+    let (repo, gateway) = level_release(opc("ns=1;s=old", 1)).await;
+    repo.previous_release(&provider_files(
+        &live_line1(json!([opc("ns=1;s=old", 1), gone("ns=1;s=gone")])),
+        PROVIDER,
+    ));
+    let live = |level: &str| live_line1(json!([opc(level, 1), gone("ns=1;s=gone-edited")]));
+
+    gateway.set_tag_tree(PROVIDER, live("ns=1;s=old"));
+    let result = check(&repo, &gateway).await;
+    assert_eq!(result.release_drift.status, DriftStatus::None);
+
+    gateway.set_tag_tree(PROVIDER, live("ns=1;s=edited"));
+    let err = plan(&repo, &gateway).await.expect_err("drift refuses");
+    match &err {
+        CoreError::DestructiveChangeRefused { gate, keys, .. } => {
+            assert_eq!(gate, "release_drift");
+            assert_eq!(keys, &["tag:PlantA/Line1/Level"]);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A recorded folder the new release drops is held, not removed, while a
+/// live node below it stays: the deploy leaves it as it is, so a live edit
+/// to it that equals neither release is no drift.
+#[tokio::test]
+async fn release_drift_leaves_a_held_node_alone() {
+    let repo = checkout(&[PROVIDER]);
+    repo.tag("Line1/Keep", KEEP);
+    let gateway = importing(&repo, FakeProjects::new()).await;
+    // v0.9.0 placed `Line1/Old/Inner`; the record lists `Line1/Old`, not
+    // `Inner`, so `Inner` stays and holds its folder.
+    repo.previous_release(&provider_files(
+        &live_line1(json!([
+            keep_live("Keep"),
+            {"name":"Old","tagType":"Folder","tags":[keep_live("Inner")]}
+        ])),
+        PROVIDER,
+    ));
+    repo.tag_record(PROJECT, &["Line1", "Line1/Keep", "Line1/Old"]);
+    gateway.set_tag_tree(
+        PROVIDER,
+        live_line1(json!([
+            keep_live("Keep"),
+            {"name":"Old","tagType":"Folder","documentation":"edited live",
+             "tags":[keep_live("Inner")]}
+        ])),
+    );
+
+    let result = check(&repo, &gateway).await;
+    let tags = result.tags.as_ref().expect("data.tags");
+    assert_eq!(tags.removed_count, 0, "held");
+    assert_eq!(result.release_drift.status, DriftStatus::None);
+    assert_eq!(result.release_drift.tags_count, 0);
 }
 
 /// TAGDEP-11: with no record (the first deploy of the provider, adoption)
@@ -1556,8 +1744,8 @@ async fn check_with_a_record_writes_nothing() {
     repo.tag("Line1/Keep", KEEP);
     repo.tag("Line1/Speed", SPEED);
     let inner = importing(&repo, FakeProjects::new()).await;
-    inner.set_tag_tree(
-        PROVIDER,
+    repo.deployed_tags(
+        &inner,
         live_line1(json!([keep_live("Keep"), keep_live("Old")])),
     );
     repo.tag_record(PROJECT, &["Line1", "Line1/Keep", "Line1/Old"]);
@@ -1641,7 +1829,7 @@ async fn changed_node_keeps_live_value() {
     let repo = checkout(&[PROVIDER]);
     repo.tag("Line1/Count", COUNT_DOC);
     let gateway = importing(&repo, FakeProjects::new()).await;
-    gateway.set_tag_tree(PROVIDER, live_count(json!([])));
+    repo.deployed_tags(&gateway, live_count(json!([])));
 
     let checked = check(&repo, &gateway).await;
     let tags = checked.tags.as_ref().expect("data.tags");
@@ -1792,7 +1980,7 @@ async fn verify_ignores_values_on_created_nodes() {
     repo.tag("Line1/Count", COUNT_DOC);
     repo.tag("Line1/Speed", SPEED);
     let gateway = importing(&repo, FakeProjects::new().with_created_value(json!(99))).await;
-    gateway.set_tag_tree(PROVIDER, live_count(json!([])));
+    repo.deployed_tags(&gateway, live_count(json!([])));
 
     let result = apply(&repo, &gateway).await.expect("the run completes");
     assert_eq!(result.outcome, ProjectOutcome::Applied, "{result:?}");
@@ -1809,8 +1997,8 @@ async fn drift_never_sent() {
     repo.tag("Line1/Count", COUNT_DOC);
     repo.tag("Line1/Speed", SPEED);
     let gateway = importing(&repo, FakeProjects::new()).await;
-    gateway.set_tag_tree(
-        PROVIDER,
+    repo.deployed_tags(
+        &gateway,
         live_count(json!([
             {"name":"Stray","tagType":"AtomicTag","valueSource":"memory","value":4},
             {"name":"Old","tagType":"Folder","tags":[
@@ -1861,8 +2049,8 @@ async fn removed_property_follows_choice_c() {
         FakeProjects::new().with_value_write_after_first_import(PROVIDER, "Line1/Count", json!(77)),
     )
     .await;
-    gateway.set_tag_tree(
-        PROVIDER,
+    repo.deployed_tags(
+        &gateway,
         live_line1(
             json!([{"name":"Count","tagType":"AtomicTag","dataType":"Int4",
             "valueSource":"memory","value":9,"defaultValue":1,"tooltip":"tip"}]),
@@ -1933,8 +2121,8 @@ async fn removed_property_carries_a_tag_without_value_source() {
         FakeProjects::new().with_value_write_after_first_import(PROVIDER, "Line1/Count", json!(77)),
     )
     .await;
-    gateway.set_tag_tree(
-        PROVIDER,
+    repo.deployed_tags(
+        &gateway,
         live_line1(
             json!([{"name":"Count","tagType":"AtomicTag","dataType":"Int4",
             "value":9,"defaultValue":1,"tooltip":"tip"}]),
@@ -1979,8 +2167,8 @@ async fn removed_property_sends_an_opc_tag_stripped() {
     );
     repo.tag("Line1/Speed", SPEED);
     let gateway = importing(&repo, FakeProjects::new()).await;
-    gateway.set_tag_tree(
-        PROVIDER,
+    repo.deployed_tags(
+        &gateway,
         live_line1(
             json!([{"name":"Count","tagType":"AtomicTag","dataType":"Int4",
             "valueSource":"opc","value":9,"tooltip":"tip"}]),
@@ -2011,8 +2199,8 @@ async fn carry_guard_refuses_an_unresolved_value_source() {
         r#"{"dataType":"Int4","tagType":"AtomicTag","value":1,"valueSource":{"bindType":"parameter","binding":"{src}"}}"#,
     );
     let gateway = importing(&repo, FakeProjects::new()).await;
-    gateway.set_tag_tree(
-        PROVIDER,
+    repo.deployed_tags(
+        &gateway,
         live_line1(
             json!([{"name":"Count","tagType":"AtomicTag","dataType":"Int4",
             "valueSource":{"bindType":"parameter","binding":"{src}"},
@@ -3013,7 +3201,7 @@ async fn changed_two(repo: &Checkout, count: &str, gateway: FakeProjects) -> Fak
     repo.tag("Line1/Count", count);
     repo.tag("Line2/X", X_DOC);
     let gateway = importing(repo, gateway).await;
-    gateway.set_tag_tree(PROVIDER, two_lines(json!({})));
+    repo.deployed_tags(&gateway, two_lines(json!({})));
     gateway
 }
 
@@ -3254,7 +3442,7 @@ async fn rollback_carries_fresh_value_without_value_source() {
         .as_object_mut()
         .expect("Count")
         .remove("valueSource");
-    gateway.set_tag_tree(PROVIDER, tree);
+    repo.deployed_tags(&gateway, tree);
 
     let result = apply(&repo, &gateway).await.expect("a verdict");
     assert_eq!(result.outcome, ProjectOutcome::TagsRolledBack, "{result:?}");
@@ -3300,7 +3488,7 @@ async fn verify_red_rolls_back() {
         ),
     )
     .await;
-    gateway.set_tag_tree(PROVIDER, live_count(json!([])));
+    repo.deployed_tags(&gateway, live_count(json!([])));
 
     let result = apply(&repo, &gateway).await.expect("a verdict");
     assert_eq!(result.outcome, ProjectOutcome::TagsRolledBack, "{result:?}");
@@ -3326,7 +3514,7 @@ async fn project_unverified_rolls_back_both() {
     let repo = checkout(&[PROVIDER]);
     repo.tag("Line1/Count", COUNT_DOC);
     let gateway = importing(&repo, FakeProjects::new()).await;
-    gateway.set_tag_tree(PROVIDER, live_count(json!([])));
+    repo.deployed_tags(&gateway, live_count(json!([])));
     gateway.mutate_child_after_import(PROJECT, 1);
     let release = std::fs::read(repo.data.join(RELEASE_REL)).expect("the release record");
 
@@ -3369,7 +3557,7 @@ async fn project_refused_rolls_back_tags() {
     let repo = checkout(&[PROVIDER]);
     repo.tag("Line1/Count", COUNT_DOC);
     let gateway = importing(&repo, FakeProjects::new().with_project_import_denied()).await;
-    gateway.set_tag_tree(PROVIDER, live_count(json!([])));
+    repo.deployed_tags(&gateway, live_count(json!([])));
 
     let result = apply(&repo, &gateway).await.expect("a verdict");
     assert_eq!(result.outcome, ProjectOutcome::RolledBack, "{result:?}");
@@ -3402,7 +3590,7 @@ async fn created_nodes_end_rollback_failed() {
         FakeProjects::new().with_created_default_value(json!("seed-sentinel")),
     )
     .await;
-    gateway.set_tag_tree(PROVIDER, live_count(json!([])));
+    repo.deployed_tags(&gateway, live_count(json!([])));
 
     let err = apply(&repo, &gateway)
         .await
@@ -3585,8 +3773,8 @@ async fn partial_batch_rolls_back_the_applied_nodes() {
     repo.tag("Line1/Count", COUNT_DOC);
     repo.tag("Line1/Other", X_DOC);
     let gateway = importing(&repo, FakeProjects::new().with_tag_import_partial(1, 1)).await;
-    gateway.set_tag_tree(
-        PROVIDER,
+    repo.deployed_tags(
+        &gateway,
         live_count(
             json!([{"name":"Other","tagType":"AtomicTag","dataType":"Int4",
             "valueSource":"memory","value":4,"defaultValue":1,"documentation":"old"}]),
@@ -3759,7 +3947,7 @@ async fn provider_settings_restored_after_a_later_failure() {
     );
     repo.tag("Line1/Count", COUNT_DOC);
     let gateway = importing(&repo, FakeProjects::new().with_tag_import_failure(1)).await;
-    gateway.set_tag_tree(PROVIDER, live_count(json!([])));
+    repo.deployed_tags(&gateway, live_count(json!([])));
     assert_eq!(
         gateway
             .provider_record(PROVIDER)
@@ -4407,7 +4595,7 @@ async fn journal_left_after_rollback_failed() {
         FakeProjects::new().with_created_default_value(json!("seed-sentinel")),
     )
     .await;
-    gateway.set_tag_tree(PROVIDER, live_count(json!([])));
+    repo.deployed_tags(&gateway, live_count(json!([])));
 
     let err = apply(&repo, &gateway).await.expect_err("rollback_failed");
     assert_eq!(err.code(), "rollback_failed", "{err}");
@@ -4533,7 +4721,7 @@ async fn rollback_run_restores_a_green_run_that_changed_nodes() {
     let repo = checkout(&[PROVIDER]);
     repo.tag("Line1/Count", COUNT_DOC);
     let gateway = importing(&repo, FakeProjects::new()).await;
-    gateway.set_tag_tree(PROVIDER, live_count(json!([])));
+    repo.deployed_tags(&gateway, live_count(json!([])));
     let pre_project = digest(&gateway.export_bytes(PROJECT).await.expect("export"));
     let pre_record = std::fs::read(repo.data.join(TAG_RECORD_REL)).expect("the old record");
 
@@ -4610,7 +4798,7 @@ async fn rollback_run_of_a_run_that_created_nodes_ends_rollback_failed() {
     repo.tag("Line1/Count", COUNT_DOC);
     repo.tag("Line1/Speed", SPEED);
     let gateway = importing(&repo, FakeProjects::new()).await;
-    gateway.set_tag_tree(PROVIDER, live_count(json!([])));
+    repo.deployed_tags(&gateway, live_count(json!([])));
     let pre_project = digest(&gateway.export_bytes(PROJECT).await.expect("export"));
     let applied = apply(&repo, &gateway).await.expect("green");
     assert_eq!(applied.outcome, ProjectOutcome::Applied, "{applied:?}");
@@ -4653,8 +4841,9 @@ async fn rollback_run_of_a_run_that_created_nodes_ends_rollback_failed() {
         run_record,
         "records go back only after a green undo"
     );
-    // the journal now refuses the next deploy, naming the same command
-    let next = apply(&repo, &gateway).await.expect_err("refused");
+    // the journal now refuses the next deploy, naming the same command, and
+    // not the drift the half-undone run left
+    let next = plan(&repo, &gateway).await.expect_err("refused");
     assert_eq!(next.code(), "deploy_journal_present");
 }
 
@@ -4666,7 +4855,7 @@ async fn rollback_run_of_another_run_is_refused() {
     let repo = checkout(&[PROVIDER]);
     repo.tag("Line1/Count", COUNT_DOC);
     let gateway = importing(&repo, FakeProjects::new()).await;
-    gateway.set_tag_tree(PROVIDER, live_count(json!([])));
+    repo.deployed_tags(&gateway, live_count(json!([])));
     let err = rollback_run(&repo, &gateway, OLD_RUN, false)
         .await
         .expect_err("no pre-image yet");
@@ -4705,7 +4894,7 @@ async fn rollback_run_check_writes_nothing() {
     repo.tag("Line1/Count", COUNT_DOC);
     repo.tag("Line1/Speed", SPEED);
     let gateway = importing(&repo, FakeProjects::new()).await;
-    gateway.set_tag_tree(PROVIDER, live_count(json!([])));
+    repo.deployed_tags(&gateway, live_count(json!([])));
     let applied = apply(&repo, &gateway).await.expect("green");
     let run_id = applied.run_id.clone().expect("a run id");
     let gateway = ForbidProjectWrites(gateway);
@@ -5229,7 +5418,7 @@ async fn created_and_failing(repo: &Checkout, gateway: FakeProjects) -> FakeProj
     repo.tag("Line1/Speed", SPEED);
     repo.tag("Line2/X", X_DOC);
     let gateway = importing(repo, gateway.with_tag_import_failure(3)).await;
-    gateway.set_tag_tree(PROVIDER, two_lines(json!({})));
+    repo.deployed_tags(&gateway, two_lines(json!({})));
     gateway
 }
 
@@ -5430,8 +5619,8 @@ async fn removal_unconfirmed_is_named() {
     let repo = checkout(&[PROVIDER]);
     repo.tag("Line1/Keep", KEEP);
     let gateway = importing(&repo, FakeProjects::new()).await;
-    gateway.set_tag_tree(
-        PROVIDER,
+    repo.deployed_tags(
+        &gateway,
         live_line1(json!([keep_live("Keep"), memory("R0", 7), memory("R1", 8)])),
     );
     repo.tag_record(PROJECT, &["Line1", "Line1/Keep", "Line1/R0", "Line1/R1"]);
@@ -5470,7 +5659,7 @@ async fn rollback_keeps_created_folder_with_drift_child() {
             ),
     )
     .await;
-    gateway.set_tag_tree(PROVIDER, two_lines(json!({})));
+    repo.deployed_tags(&gateway, two_lines(json!({})));
     let route = FakeTagDeleteRoute::new(&gateway, &[PROVIDER]);
 
     let err = apply_with(&repo, &gateway, routed(&route))
@@ -5579,7 +5768,7 @@ async fn green_run_that_created_speed(repo: &Checkout) -> (FakeProjects, String)
     repo.tag("Line1/Count", COUNT_DOC);
     repo.tag("Line1/Speed", SPEED);
     let gateway = importing(repo, FakeProjects::new()).await;
-    gateway.set_tag_tree(PROVIDER, live_count(json!([])));
+    repo.deployed_tags(&gateway, live_count(json!([])));
     let applied = apply(repo, &gateway).await.expect("green");
     assert_eq!(applied.outcome, ProjectOutcome::Applied, "{applied:?}");
     let run_id = applied.run_id.clone().expect("a run id");
@@ -5817,8 +6006,8 @@ fn destructive(repo: &Checkout) -> ProjectsInput {
 async fn removing(repo: &Checkout) -> FakeProjects {
     repo.tag("Line1/Keep", KEEP);
     let gateway = importing(repo, FakeProjects::new()).await;
-    gateway.set_tag_tree(
-        PROVIDER,
+    repo.deployed_tags(
+        &gateway,
         live_line1(json!([
             keep_live("Keep"),
             keep_live("Old"),
@@ -6239,8 +6428,8 @@ async fn removal_of_folder_follows_delete_mode() {
     let repo = checkout(&[PROVIDER]);
     repo.tag("Line1/Keep", KEEP);
     let gateway = importing(&repo, FakeProjects::new()).await;
-    gateway.set_tag_tree(
-        PROVIDER,
+    repo.deployed_tags(
+        &gateway,
         tree_with(
             json!([keep_live("Keep")]),
             json!([{"name":"Line2","tagType":"Folder","tags":[memory("A", 1), memory("B", 2)]}]),
@@ -6298,8 +6487,8 @@ async fn removal_of_folder_gaining_a_live_child_rolls_back() {
         FakeProjects::new().with_tag_added_after_import(1, PROVIDER, "Line2", memory("Other", 5)),
     )
     .await;
-    gateway.set_tag_tree(
-        PROVIDER,
+    repo.deployed_tags(
+        &gateway,
         tree_with(
             json!([{"name":"Count","tagType":"AtomicTag","dataType":"Int4",
                     "valueSource":"memory","value":9,"defaultValue":1,"documentation":"old"}]),
@@ -6375,8 +6564,8 @@ async fn removal_delete_failure_recreates() {
     let repo = checkout(&[PROVIDER]);
     repo.tag("Line1/Keep", KEEP);
     let gateway = importing(&repo, FakeProjects::new()).await;
-    gateway.set_tag_tree(
-        PROVIDER,
+    repo.deployed_tags(
+        &gateway,
         live_line1(json!([
             keep_live("Keep"),
             memory("R0", 7),
@@ -6443,8 +6632,8 @@ async fn removal_delete_failure_recreates_a_tag_without_default_value() {
     let repo = checkout(&[PROVIDER]);
     repo.tag("Line1/Keep", KEEP);
     let gateway = importing(&repo, FakeProjects::new()).await;
-    gateway.set_tag_tree(
-        PROVIDER,
+    repo.deployed_tags(
+        &gateway,
         live_line1(json!([
             keep_live("Keep"),
             {"name": "R0", "dataType": "Int4", "tagType": "AtomicTag", "value": 7,
@@ -6489,8 +6678,8 @@ async fn removal_recreate_with_another_default_value_stays_red() {
         FakeProjects::new().with_created_default_value(json!(99)),
     )
     .await;
-    gateway.set_tag_tree(
-        PROVIDER,
+    repo.deployed_tags(
+        &gateway,
         live_line1(json!([
             keep_live("Keep"),
             {"name": "R0", "dataType": "Int4", "tagType": "AtomicTag", "value": 7,
@@ -6526,8 +6715,8 @@ async fn removal_verify_red_recreates() {
     let repo = checkout(&[PROVIDER]);
     repo.tag("Line1/Keep", KEEP);
     let gateway = importing(&repo, FakeProjects::new()).await;
-    gateway.set_tag_tree(
-        PROVIDER,
+    repo.deployed_tags(
+        &gateway,
         live_line1(json!([
             keep_live("Keep"),
             memory("R0", 7),
@@ -6664,8 +6853,8 @@ async fn removal_paths_recorded_on_the_host_before_each_call() {
     let repo = checkout(&[PROVIDER]);
     repo.tag("Line1/Keep", KEEP);
     let gateway = importing(&repo, FakeProjects::new()).await;
-    gateway.set_tag_tree(
-        PROVIDER,
+    repo.deployed_tags(
+        &gateway,
         live_line1(json!([
             keep_live("Keep"),
             memory("R0", 7),
@@ -6721,8 +6910,8 @@ async fn rollback_run_recreates_what_a_deleting_run_deleted() {
     let repo = checkout(&[PROVIDER]);
     repo.tag("Line1/Keep", KEEP);
     let gateway = importing(&repo, FakeProjects::new()).await;
-    gateway.set_tag_tree(
-        PROVIDER,
+    repo.deployed_tags(
+        &gateway,
         live_line1(json!([keep_live("Keep"), memory("R0", 7), memory("R1", 8)])),
     );
     repo.tag_record(PROJECT, &["Line1", "Line1/Keep", "Line1/R0", "Line1/R1"]);
@@ -6782,8 +6971,8 @@ async fn rollback_run_refuses_a_stale_deleted_list() {
         let repo = checkout(&[PROVIDER]);
         repo.tag("Line1/Keep", KEEP);
         let gateway = importing(&repo, FakeProjects::new()).await;
-        gateway.set_tag_tree(
-            PROVIDER,
+        repo.deployed_tags(
+            &gateway,
             live_line1(json!([keep_live("Keep"), memory("R0", 7)])),
         );
         repo.tag_record(PROJECT, &["Line1", "Line1/Keep", "Line1/R0"]);
@@ -7155,8 +7344,8 @@ async fn record_run_keeps_verified_tags_when_the_release_record_fails() {
 async fn rollback_node_over_the_cap_refused_before_any_write() {
     let repo = checkout(&[PROVIDER]);
     let gateway = changed_two(&repo, COUNT_DOC, FakeProjects::new()).await;
-    gateway.set_tag_tree(
-        PROVIDER,
+    repo.deployed_tags(
+        &gateway,
         two_lines(json!({"documentation": "d".repeat(600_000)})),
     );
     let before = gateway.call_log().len();
@@ -7199,7 +7388,7 @@ async fn rollback_deletes_read_the_provider_after_the_restores() {
             ),
     )
     .await;
-    gateway.set_tag_tree(PROVIDER, two_lines(json!({})));
+    repo.deployed_tags(&gateway, two_lines(json!({})));
     let route = FakeTagDeleteRoute::new(&gateway, &[PROVIDER]);
 
     let err = apply_with(&repo, &gateway, routed(&route))
@@ -7252,7 +7441,7 @@ async fn rollback_keeps_a_created_type_a_live_node_uses() {
             ),
     )
     .await;
-    gateway.set_tag_tree(PROVIDER, two_lines(json!({})));
+    repo.deployed_tags(&gateway, two_lines(json!({})));
     let route = FakeTagDeleteRoute::new(&gateway, &[PROVIDER]);
 
     let err = apply_with(&repo, &gateway, routed(&route))
@@ -7532,7 +7721,7 @@ async fn designers_checked_again_before_the_project_import() {
         FakeProjects::new().with_designers_script(vec![vec![], vec![session]]),
     )
     .await;
-    gateway.set_tag_tree(PROVIDER, live_count(json!([])));
+    repo.deployed_tags(&gateway, live_count(json!([])));
 
     let outcome = apply(&repo, &gateway).await;
     let text = match &outcome {
@@ -7573,7 +7762,7 @@ async fn designers_refusal_before_the_import_never_imports_the_pre_image() {
             .with_project_edited_on_designers_read(1, PROJECT),
     )
     .await;
-    gateway.set_tag_tree(PROVIDER, live_count(json!([])));
+    repo.deployed_tags(&gateway, live_count(json!([])));
 
     let result = apply(&repo, &gateway).await.expect("a rolled-back verdict");
     assert!(!result.ok, "{result:?}");
@@ -7605,7 +7794,7 @@ async fn reads_after_a_tag_import_retry_a_transient_error() {
         FakeProjects::new().with_tag_exports_failing_after_import(2),
     )
     .await;
-    gateway.set_tag_tree(PROVIDER, live_count(json!([])));
+    repo.deployed_tags(&gateway, live_count(json!([])));
 
     let result = apply(&repo, &gateway).await.expect("the run completes");
     assert_eq!(result.outcome, ProjectOutcome::Applied, "{result:?}");
@@ -7625,7 +7814,7 @@ async fn rollback_run_puts_the_release_record_back() {
     let repo = checkout(&[PROVIDER]);
     repo.tag("Line1/Count", COUNT_DOC);
     let gateway = importing(&repo, FakeProjects::new()).await;
-    gateway.set_tag_tree(PROVIDER, live_count(json!([])));
+    repo.deployed_tags(&gateway, live_count(json!([])));
     let pre_release = std::fs::read(repo.data.join(RELEASE_REL)).expect("the old record");
 
     let applied = apply(&repo, &gateway).await.expect("green");
@@ -7750,7 +7939,7 @@ async fn shape_change_rolls_back_through_a_prune() {
     )
     .await;
     let pre = scanner_tree(SCANNER_FOLDER, S1_FOLDER);
-    gateway.set_tag_tree(PROVIDER, pre);
+    repo.deployed_tags(&gateway, pre);
     let type_before = live_node(&gateway, "_types_/Scanner").await.expect("live");
     let s1_before = live_node(&gateway, "Line1/S1").await.expect("live");
 
@@ -7841,7 +8030,7 @@ async fn shape_change_rolls_back_through_a_prune() {
 async fn shape_change_back_to_a_folder_applies() {
     let repo = scanner_checkout(SCANNER_FOLDER, S1_FOLDER);
     let gateway = importing(&repo, FakeProjects::new().with_inherited_shape_rule()).await;
-    gateway.set_tag_tree(PROVIDER, scanner_tree(SCANNER_INSTANCE, S1_INSTANCE));
+    repo.deployed_tags(&gateway, scanner_tree(SCANNER_INSTANCE, S1_INSTANCE));
 
     let result = apply(&repo, &gateway).await.expect("the run completes");
     assert_eq!(result.outcome, ProjectOutcome::Applied, "{result:?}");
@@ -7909,7 +8098,7 @@ async fn the_shape_rule_refuses_an_unpruned_overwrite() {
 async fn rollback_run_prunes_a_member_a_stale_instance_override_holds() {
     let repo = scanner_checkout(SCANNER_INSTANCE, S1_INSTANCE);
     let gateway = importing(&repo, FakeProjects::new().with_inherited_shape_rule()).await;
-    gateway.set_tag_tree(PROVIDER, scanner_tree(SCANNER_FOLDER, S1_FOLDER));
+    repo.deployed_tags(&gateway, scanner_tree(SCANNER_FOLDER, S1_FOLDER));
     let type_before = live_node(&gateway, "_types_/Scanner").await.expect("live");
     let s1_before = live_node(&gateway, "Line1/S1").await.expect("live");
     let applied = apply(&repo, &gateway).await.expect("green");
@@ -8165,6 +8354,7 @@ async fn created_provider_needs_no_allow_manual_undo() {
     let gateway = without_provider(&repo).await;
     let input = ProjectsInput {
         allow_first_change: Some("a new provider".to_string()),
+        allow_release_drift: None,
         discard_gateway_changes: None,
         allow_git_sync_hazards: None,
         ..no_manual_undo(&repo)
@@ -8189,7 +8379,7 @@ async fn changed_only_run_needs_no_allow_manual_undo() {
     let repo = checkout(&[PROVIDER]);
     repo.tag("Line1/Count", COUNT_DOC);
     let gateway = importing(&repo, FakeProjects::new()).await;
-    gateway.set_tag_tree(PROVIDER, live_count(json!([])));
+    repo.deployed_tags(&gateway, live_count(json!([])));
 
     let input = no_manual_undo(&repo);
     let (loaded, prepared) = plan_with(&repo, &input, &gateway, Seams::default())
@@ -8293,7 +8483,7 @@ async fn import_flag_write_failure_stops_before_the_import() {
     let repo = checkout(&[PROVIDER]);
     repo.tag("Line1/Count", COUNT_DOC);
     let gateway = importing(&repo, FakeProjects::new()).await;
-    gateway.set_tag_tree(PROVIDER, live_count(json!([])));
+    repo.deployed_tags(&gateway, live_count(json!([])));
     let log = HostLog::new(&repo, &gateway, false).failing_import_flag();
 
     let result = run_logged(&repo, &gateway, &log)
@@ -8380,7 +8570,7 @@ async fn rollback_run_after_the_import_still_restores_the_project() {
     let repo = checkout(&[PROVIDER]);
     repo.tag("Line1/Count", COUNT_DOC);
     let gateway = importing(&repo, FakeProjects::new()).await;
-    gateway.set_tag_tree(PROVIDER, live_count(json!([])));
+    repo.deployed_tags(&gateway, live_count(json!([])));
     let applied = apply(&repo, &gateway).await.expect("green");
     let run_id = applied.run_id.clone().expect("a run id");
     assert_eq!(host_run(&repo).import_sent, Some(true));

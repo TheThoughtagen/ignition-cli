@@ -144,6 +144,66 @@ pub fn put(root: &Path, rel: &str, body: &str) {
     std::fs::write(path, body).expect("write");
 }
 
+/// Commit exactly `files` and tag the commit `tag` (moved when it exists) in the checkout `repo`,
+/// made a git repository when it is none. The files are committed from a temp
+/// dir onto no branch, so the checkout's own work tree, HEAD and index (the
+/// release being deployed) stay as they are.
+pub fn tag_tree<'a>(repo: &Path, tag: &str, files: impl IntoIterator<Item = (&'a str, &'a [u8])>) {
+    if !repo.join(".git").exists() {
+        git(repo, &["init", "-q", "-b", "main"]);
+        // A run directory must be ignored in a git checkout.
+        put(repo, ".gitignore", ".ign/\n");
+    }
+    let tree = tempfile::tempdir().expect("tempdir");
+    for (rel, bytes) in files {
+        let path = tree.path().join(rel);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, bytes).expect("write");
+    }
+    let git_dir = format!("--git-dir={}", repo.join(".git").display());
+    let work_tree = format!("--work-tree={}", tree.path().display());
+    // An index of its own and a commit on no branch: the checkout's HEAD and
+    // index stay at the release.
+    let index = tempfile::tempdir().expect("tempdir");
+    let at = |args: &[&str]| {
+        let out = git_command(tree.path())
+            .env("GIT_INDEX_FILE", index.path().join("index"))
+            .args([&git_dir, &work_tree])
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    at(&["add", "-A"]);
+    let files = at(&["write-tree"]);
+    let commit = at(&["commit-tree", &files, "-m", tag]);
+    at(&["tag", "-f", tag, &commit]);
+}
+
+/// The native files of the live tag tree `tree`, for [`tag_tree`]: the release
+/// that left that tree on the gateway held them. A folder is a directory,
+/// which its files make.
+pub fn provider_files(tree: &serde_json::Value, provider: &str) -> Vec<(String, Vec<u8>)> {
+    use ignition_core::deploy::native_tags::encode_fs_name;
+    ignition_core::deploy::tag_canon::flatten_tree(tree, provider)
+        .expect("a tag tree")
+        .iter()
+        .filter(|(_, node)| node["tagType"] != "Folder")
+        .map(|(path, node)| {
+            let file: Vec<String> = path.split('/').map(encode_fs_name).collect();
+            (
+                format!("tags/{provider}/{}.json", file.join("/")),
+                node.to_string().into_bytes(),
+            )
+        })
+        .collect()
+}
+
 /// The fixture.
 pub struct GitFixture {
     _dir: tempfile::TempDir,

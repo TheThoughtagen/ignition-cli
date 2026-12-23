@@ -42,7 +42,9 @@ use serde_json::Value;
 
 use super::native_tags::{NativeProvider, NonCanonical};
 use super::projects::ProviderSettings;
-use super::tag_canon::{CanonOpts, canonical, diff_properties, in_types, strip_runtime_values};
+use super::tag_canon::{
+    CanonOpts, canonical, config_diff, diff_properties, in_types, strip_runtime_values,
+};
 use super::tag_record::TagRecord;
 use super::tree::sha256_hex;
 use crate::client::tags::TagProviderRecord;
@@ -172,14 +174,7 @@ pub fn plan_provider(
             }
             continue;
         };
-        let opts = CanonOpts {
-            // Below `_types_/` a member's value is the type's default:
-            // configuration, never stripped.
-            strip_values: !in_types(path),
-            created: false,
-            exports: false,
-        };
-        let properties = diff_properties(&node.json, live_node, path, opts);
+        let properties = config_diff(&node.json, live_node, path);
         if !properties.is_empty() {
             plan.changed.push(NodeChange {
                 path: path.clone(),

@@ -33,6 +33,7 @@ pub mod project_run;
 pub mod project_tags;
 pub mod projects;
 pub mod pull;
+pub mod release_drift;
 pub mod render;
 pub mod rules;
 pub mod tag_apply;

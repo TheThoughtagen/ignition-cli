@@ -1675,6 +1675,32 @@ fn escape_error_text(text: &str) -> String {
     escape_control_keeping(text, |c| c == '\n')
 }
 
+/// The release drift line of the human form; the paths are in the JSON data.
+fn release_drift_line(
+    result: &ignition_core::actions::deploy_projects::DeployProjectsResult,
+) -> String {
+    use ignition_core::deploy::release_drift::DriftStatus;
+    let drift = &result.release_drift;
+    let reason = escape_control(drift.reason.as_deref().unwrap_or("unknown"));
+    let line = match drift.status {
+        DriftStatus::None => "release drift: none".to_string(),
+        DriftStatus::Found => format!(
+            "release drift: {} file(s), {} tag(s) differ from {} and {}",
+            drift.files_count,
+            drift.tags_count,
+            escape_control(drift.previous_release.as_deref().unwrap_or("none")),
+            escape_control(&result.release)
+        ),
+        DriftStatus::NotChecked => return format!("release drift: not checked ({reason})"),
+    };
+    // Only the owned tags were compared; the git gates have the files.
+    if drift.reason.is_some() {
+        format!("{line} (project files: {reason})")
+    } else {
+        line
+    }
+}
+
 /// The lines of the `ign deploy projects --check` human form. Every name that
 /// comes from the repo (project, environment, gateway, excluded paths) or from
 /// the live export (removed paths) goes through [`escape_control`]; so does
@@ -1872,6 +1898,7 @@ fn deploy_projects_human_lines(
     if let Some(reason) = &result.allow_first_change {
         lines.push(format!("first change allowed: {}", escape_control(reason)));
     }
+    lines.push(release_drift_line(result));
     if result.allow_downgrade {
         lines.push("downgrade allowed (--allow-downgrade)".to_string());
     }
@@ -4417,7 +4444,7 @@ mod tests {
     use super::{
         civil_from_days, connection_line, delete_route_line, deploy_projects_human_lines,
         describe_apply_event, describe_projects_event, device_rows, escape_control,
-        escape_error_text, iso_utc, orphan_lines,
+        escape_error_text, iso_utc, orphan_lines, release_drift_line,
     };
     use ignition_core::client::connections::{GatewayConnection, GatewayDevice};
     use ignition_core::deploy::apply::{ApplyEvent, RollbackCause};
@@ -4595,6 +4622,10 @@ mod tests {
             previous_release: None,
             recorded_sha256: None,
             live_matches_last_deploy: None,
+            release_drift: ignition_core::deploy::release_drift::ReleaseDriftReport::not_checked(
+                "no_release_record",
+                None,
+            ),
             allow_downgrade: false,
             allow_first_change: None,
             warnings: Vec::new(),
@@ -5234,6 +5265,37 @@ mod tests {
                 outcome: ProjectOutcome::ImportedUnverified
             }),
             "finished: imported_unverified"
+        );
+    }
+
+    #[test]
+    fn release_drift_prints_one_line() {
+        use ignition_core::deploy::release_drift::DriftStatus;
+        let mut result = projects_result();
+        assert_eq!(
+            release_drift_line(&result),
+            "release drift: not checked (no_release_record)"
+        );
+        result.release_drift.reason = None;
+        result.release_drift.status = DriftStatus::None;
+        assert_eq!(release_drift_line(&result), "release drift: none");
+        result.release_drift.reason = Some("git_managed".to_string());
+        assert_eq!(
+            release_drift_line(&result),
+            "release drift: none (project files: git_managed)"
+        );
+        result.release_drift.reason = None;
+        result.release_drift.status = DriftStatus::Found;
+        result.release_drift.previous_release = Some("v0\u{1b}[2J".to_string());
+        result.release_drift.files_count = 2;
+        result.release_drift.tags_count = 1;
+        assert_eq!(
+            release_drift_line(&result),
+            "release drift: 2 file(s), 1 tag(s) differ from v0\\u{1b}[2J and v1"
+        );
+        assert!(
+            deploy_projects_human_lines(&result).contains(&release_drift_line(&result)),
+            "the human output holds the line"
         );
     }
 

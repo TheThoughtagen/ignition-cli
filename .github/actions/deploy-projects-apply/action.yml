@@ -848,7 +848,7 @@ runs:
               }
               if (err && err.code === 'destructive_change_refused') {
                 return result(false, 'destructive_refused',
-                  prefix + ' refused: the deploy is a downgrade or a first change, this workflow never passes the allow flags, and nothing was written',
+                  prefix + ' refused: the deploy is a downgrade or a first change, or release drift (live files or tags that match neither release), this workflow never passes the allow flags, and nothing was written',
                   errDetails());
               }
               return result(false, 'usage', prefix + ' failed: pipeline bug (exit 2' + (err && err.code ? ', ' + str(err.code) : '') + ')',

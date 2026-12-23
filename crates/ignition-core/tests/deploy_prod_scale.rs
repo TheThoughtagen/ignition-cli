@@ -1718,6 +1718,24 @@ const DEFAULT_GROUP_UNIT: &str = r#"{
 }"#;
 const GROUP_UNIT_RESOURCE: &str = r#"{"scope":"A","version":1,"restricted":false,"overridable":true,"files":["config.json"],"attributes":{}}"#;
 
+/// The git tag `v0.9.0`, the recorded release that left `live` on the gateway:
+/// the release drift check reads it, so the prepare pays for that here too.
+fn tag_previous_release(
+    repo: &std::path::Path,
+    members: &[(&'static str, Vec<u8>)],
+    live: &serde_json::Value,
+) {
+    let tags = common::git_fixture::provider_files(live, native_shape::PROVIDER);
+    common::git_fixture::tag_tree(
+        repo,
+        "v0.9.0",
+        members
+            .iter()
+            .map(|(rel, bytes)| (*rel, &bytes[..]))
+            .chain(tags.iter().map(|(rel, bytes)| (rel.as_str(), &bytes[..]))),
+    );
+}
+
 /// The members of the generated repo's project: one script.
 fn shape_project_members() -> Vec<(&'static str, Vec<u8>)> {
     vec![
@@ -1944,6 +1962,7 @@ async fn project_tags_run_through_fake_at_prod_scale() {
     let gateway = FakeProjects::new()
         .with_project(native_shape::PROJECT, None, false, &members)
         .with_tag_tree(native_shape::PROVIDER, live.json.clone());
+    tag_previous_release(&repo, &members, &live.json);
     let input = ProjectsInput {
         repo: repo.clone(),
         targets: targets.clone(),
@@ -1951,6 +1970,7 @@ async fn project_tags_run_through_fake_at_prod_scale() {
         release: "v1.0.0".to_string(),
         allow_downgrade: false,
         allow_first_change: None,
+        allow_release_drift: None,
         discard_gateway_changes: None,
         allow_git_sync_hazards: None,
         allow_destructive: false,
@@ -1965,7 +1985,7 @@ async fn project_tags_run_through_fake_at_prod_scale() {
         schema_version: 1,
         gateway: gateway_dir.to_string(),
         project: native_shape::PROJECT.to_string(),
-        release: "v1.0.0".to_string(),
+        release: "v0.9.0".to_string(),
         artifact_sha256: loaded.artifact.digest.sha256.clone(),
         run_id: "20261020T101500Z-ab12".to_string(),
         deployed_at: "2026-10-20T10:15:00Z".to_string(),
@@ -2020,7 +2040,7 @@ async fn project_tags_run_through_fake_at_prod_scale() {
     let ProjectsPrepared::Ready { plan, .. } = &prepared else {
         panic!("a ready plan");
     };
-    assert_eq!(plan.action, ProjectAction::Skip, "only the tags change");
+    assert_eq!(plan.action, ProjectAction::Record, "only the tags change");
     let tags = plan.tags.as_ref().expect("data.tags");
     assert_eq!(
         (
@@ -2365,6 +2385,7 @@ async fn project_tags_deletes_at_prod_scale() {
     let gateway = FakeProjects::new()
         .with_project(native_shape::PROJECT, None, false, &members)
         .with_tag_tree(native_shape::PROVIDER, live_json.clone());
+    tag_previous_release(&repo, &members, &live_json);
     let input = ProjectsInput {
         repo: repo.clone(),
         targets: targets.clone(),
@@ -2372,6 +2393,7 @@ async fn project_tags_deletes_at_prod_scale() {
         release: "v1.0.0".to_string(),
         allow_downgrade: false,
         allow_first_change: None,
+        allow_release_drift: None,
         discard_gateway_changes: None,
         allow_git_sync_hazards: None,
         allow_destructive: true,
@@ -2384,7 +2406,7 @@ async fn project_tags_deletes_at_prod_scale() {
         schema_version: 1,
         gateway: gateway_dir.to_string(),
         project: native_shape::PROJECT.to_string(),
-        release: "v1.0.0".to_string(),
+        release: "v0.9.0".to_string(),
         artifact_sha256: loaded.artifact.digest.sha256.clone(),
         run_id: "20261020T101500Z-ab12".to_string(),
         deployed_at: "2026-10-20T10:15:00Z".to_string(),

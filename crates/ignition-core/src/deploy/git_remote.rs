@@ -1408,6 +1408,66 @@ impl HostGit {
         }
     }
 
+    /// The tree of `commit` that holds what `checkout` holds: the commit's
+    /// own tree when `checkout` is the repository's top level, the tree at
+    /// its path (`git rev-parse --show-prefix`) when it is a subdirectory.
+    /// `None` when the commit holds no directory at that path.
+    pub async fn checkout_tree(
+        &self,
+        checkout: &Path,
+        commit: &str,
+    ) -> Result<Option<String>, CoreError> {
+        require_object_id(commit)?;
+        let done = self
+            .run_ok(
+                "rev-parse --show-prefix",
+                Call::new(in_checkout(checkout, ["rev-parse", "--show-prefix"])),
+            )
+            .await?;
+        let prefix = String::from_utf8(done.stdout)
+            .map_err(|_| host_failure("the --repo path inside its git repository is not UTF-8"))?;
+        let prefix = prefix.trim_end_matches('\n').trim_end_matches('/');
+        // `<commit>:<path>` names what is at the path; peeling it to a tree
+        // refuses a file there.
+        let spec = if prefix.is_empty() {
+            format!("{commit}^{{tree}}")
+        } else {
+            format!("{commit}:{prefix}")
+        };
+        let Some(object) = self.rev_parse_quiet(checkout, &spec).await? else {
+            return Ok(None);
+        };
+        self.rev_parse_quiet(checkout, &format!("{object}^{{tree}}"))
+            .await
+    }
+
+    /// `git rev-parse --verify --quiet <spec>`: the object id, or `None` when
+    /// `spec` names nothing.
+    async fn rev_parse_quiet(
+        &self,
+        checkout: &Path,
+        spec: &str,
+    ) -> Result<Option<String>, CoreError> {
+        let done = self
+            .run(Call::new(in_checkout(
+                checkout,
+                ["rev-parse", "--verify", "--quiet", spec],
+            )))
+            .await?;
+        match done.code {
+            Some(0) => {
+                let id = String::from_utf8_lossy(&done.stdout).trim().to_string();
+                require_object_id(&id)?;
+                Ok(Some(id))
+            }
+            Some(1) => Ok(None),
+            _ => Err(host_failure(format!(
+                "git rev-parse failed: {}",
+                done.stderr.trim()
+            ))),
+        }
+    }
+
     /// `HEAD` and the modified tracked paths of the checkout. Optional index
     /// locks are off, so the call never rewrites the index.
     pub async fn checkout_status(&self, checkout: &Path) -> Result<CheckoutStatus, CoreError> {
@@ -1798,7 +1858,8 @@ impl HostGit {
             .map_err(|_| host_failure("git rev-list --count answered something unexpected"))
     }
 
-    /// Write every entry of `commit`'s tree under `dir` (created if needed)
+    /// Write every entry of `commit`'s tree (or of the tree `commit` names
+    /// itself) under `dir` (created if needed)
     /// from the raw blob bytes, so the repository's own HEAD, index and work
     /// tree are untouched.
     ///

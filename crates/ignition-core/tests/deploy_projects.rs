@@ -15,6 +15,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use common::fake_projects::{FailingRecordWriter, FakeProjects, ForbidProjectWrites};
+use common::git_fixture::tag_tree;
 use ignition_core::actions::deploy_projects::{
     ChildStatus, DeployProjectsResult, LoadedProject, NoProjectsObserver, PROJECTS_CANARY_EXEMPT,
     ProjectGateway, ProjectOutcome, ProjectsEvent, ProjectsInput, ProjectsObserver,
@@ -29,6 +30,7 @@ use ignition_core::deploy::apply::preflight::DesignerSeen;
 use ignition_core::deploy::apply::preflight::{DesignersMode, DesignersPolicy};
 use ignition_core::deploy::project_tags::MEMBER_READ_MAX;
 use ignition_core::deploy::projects::{ProjectAction, ReleaseRecord};
+use ignition_core::deploy::release_drift::DriftStatus;
 use ignition_core::deploy::tag_record::TagRecord;
 use ignition_core::deploy::transport::local::LocalFsTransport;
 use ignition_core::deploy::transport::projects::{
@@ -127,6 +129,7 @@ impl Checkout {
             release: "v1.0.0".to_string(),
             allow_downgrade: false,
             allow_first_change: None,
+            allow_release_drift: None,
             discard_gateway_changes: None,
             allow_git_sync_hazards: None,
             allow_destructive: false,
@@ -351,8 +354,9 @@ async fn check_import_counts() {
     let gateway = FakeProjects::new().with_project(PROJECT, None, false, &live);
 
     // With no record this would be a first deploy and need the reason
-    // (D-12); the member counts are the subject here, so one is recorded.
-    put_matching_record(&repo, "v0.9.0");
+    // (D-12); the member counts are the subject here, so one is recorded,
+    // naming what is live.
+    put_record(&repo, "v0.9.0", &artifact_sha(&checkout(&live)));
     let result = prepare(&repo, &gateway).await;
     assert_eq!(result.action, ProjectAction::Import);
     assert!(result.would_change);
@@ -502,7 +506,9 @@ async fn check_never_creates_ign_dir() {
     ] {
         let repo = checkout(&members);
         if recorded {
-            put_matching_record(&repo, "v1.0.0");
+            // What the last deploy left is what is live.
+            let live = if label == "import" { &edited } else { &members };
+            put_record(&repo, "v1.0.0", &artifact_sha(&checkout(live)));
         }
         let before = std::fs::read_dir(&repo.repo).expect("repo").count();
         let host_before = std::fs::read_dir(&repo.data).expect("data").count();
@@ -802,9 +808,7 @@ async fn first_deploy_change_refuses() {
 /// ordinary import, not a first deploy.
 #[tokio::test]
 async fn recorded_project_imports_without_the_first_change_reason() {
-    let repo = checkout(&base_members());
-    put_matching_record(&repo, "v0.9.0");
-    let gateway = FakeProjects::new().with_project(PROJECT, None, false, &differing_live());
+    let (repo, gateway) = recorded_import(0).await;
 
     let result = prepare(&repo, &gateway).await;
     assert_eq!(result.action, ProjectAction::Import);
@@ -883,37 +887,413 @@ async fn create_needs_no_first_change_flag() {
     assert_eq!(result.live_matches_last_deploy, None);
 }
 
-/// K13: the gateway no longer holds what `ign` last deployed. A warning, not
-/// a refusal.
-#[tokio::test]
-async fn live_drift_warns() {
-    let members = base_members();
-    let repo = checkout(&members);
-    let recorded = "b".repeat(64);
-    put_record(&repo, "v1.0.0", &recorded);
-    let gateway = FakeProjects::new().with_project(PROJECT, None, false, &members);
+/// The refusal's gate and keys.
+fn refused(err: &CoreError) -> (&str, &[String]) {
+    match err {
+        CoreError::DestructiveChangeRefused { gate, keys, count } => {
+            assert_eq!(*count, keys.len(), "{err}");
+            (gate, keys)
+        }
+        other => panic!("expected destructive_change_refused, got {other:?}"),
+    }
+}
 
-    let result = prepare(&repo, &gateway).await;
-    assert_eq!(result.recorded_sha256.as_deref(), Some(&*recorded));
+/// `members` as [`tag_tree`] takes them.
+fn files_of<'a>(
+    members: &'a [(&'static str, Vec<u8>)],
+) -> impl Iterator<Item = (&'a str, &'a [u8])> {
+    members.iter().map(|(k, v)| (*k, v.as_slice()))
+}
+
+/// The live content of a gateway project nobody's release holds.
+fn edited_live() -> Vec<(&'static str, Vec<u8>)> {
+    replace(&base_members(), CODE_KEY, OTHER_CODE)
+}
+
+const CODE_KEY: &str = "ignition/script-python/cap/code.py";
+
+/// A checkout of v1.1.0 (`base_members`) whose git repository holds v1.0.0
+/// (`differing_live`), with the release record of v1.0.0 naming the digest
+/// that tag holds.
+fn two_releases() -> (Checkout, ProjectsInput) {
+    let repo = checkout(&base_members());
+    let previous = differing_live();
+    tag_tree(&repo.repo, "v1.0.0", files_of(&previous));
+    put_record(&repo, "v1.0.0", &artifact_sha(&checkout(&previous)));
+    let mut input = repo.input();
+    input.release = "v1.1.0".to_string();
+    (repo, input)
+}
+
+fn live_project(members: &[(&'static str, Vec<u8>)]) -> FakeProjects {
+    FakeProjects::new().with_project(PROJECT, None, false, members)
+}
+
+/// R1: the gateway holds neither the last release nor this one. Refused
+/// before anything is written, where it was a warning before.
+#[tokio::test]
+async fn live_drift_equal_to_neither_refuses() {
+    let (repo, input) = two_releases();
+    let gateway = live_project(&edited_live());
+    let err = prepare_with(&repo, &gateway, &input)
+        .await
+        .expect_err("drift refuses");
+    assert_eq!(
+        refused(&err),
+        ("release_drift", &[CODE_KEY.to_string()][..])
+    );
+    assert_eq!(err.code(), "destructive_change_refused");
+    assert!(
+        err.to_string().contains("--allow-release-drift <reason>"),
+        "{err}"
+    );
+    assert!(err.to_string().contains(CODE_KEY), "{err}");
+    assert_no_run(&repo, &gateway, "a drift refusal");
+
+    // Live content that equals this release is no drift, whatever digest the
+    // record holds, and no warning either.
+    let repo = checkout(&base_members());
+    put_record(&repo, "v1.0.0", &"b".repeat(64));
+    let result = prepare(&repo, &live_project(&base_members())).await;
+    assert_eq!(result.action, ProjectAction::Skip);
     assert_eq!(result.live_matches_last_deploy, Some(false));
+    assert_eq!(result.release_drift.status, DriftStatus::None);
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+}
+
+/// The live project is v1.0.0, read from its tag: nothing to report.
+#[tokio::test]
+async fn release_drift_none_when_live_is_the_previous_release() {
+    let (repo, input) = two_releases();
+    let result = prepare_with(&repo, &live_project(&differing_live()), &input)
+        .await
+        .expect("no drift");
+    assert_eq!(result.action, ProjectAction::Import);
+    let drift = &result.release_drift;
+    assert_eq!(drift.status, DriftStatus::None);
+    assert_eq!(drift.reason, None);
+    assert_eq!(drift.previous_release.as_deref(), Some("v1.0.0"));
+    assert_eq!((drift.files_count, drift.tags_count), (0, 0));
+    assert_eq!(drift.allowed, None);
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+}
+
+/// The live project already is v1.1.0.
+#[tokio::test]
+async fn release_drift_none_when_live_is_the_new_release() {
+    let (repo, input) = two_releases();
+    let result = prepare_with(&repo, &live_project(&base_members()), &input)
+        .await
+        .expect("no drift");
+    assert_eq!(result.action, ProjectAction::Record);
+    assert_eq!(result.release_drift.status, DriftStatus::None);
+}
+
+/// Only the file that equals neither release is named: another that differs
+/// from the new release and equals the previous one is an ordinary change.
+#[tokio::test]
+async fn release_drift_refuses_a_file_equal_to_neither() {
+    const VIEW_KEY: &str = "com.inductiveautomation.perspective/views/Cap/view.json";
+    let (repo, input) = two_releases();
+    let live = replace(
+        &differing_live(),
+        VIEW_KEY,
+        br#"{"root":{"type":"edited"}}"#,
+    );
+    let err = prepare_with(&repo, &live_project(&live), &input)
+        .await
+        .expect_err("drift refuses");
+    assert_eq!(
+        refused(&err),
+        ("release_drift", &[VIEW_KEY.to_string()][..])
+    );
+}
+
+/// R2: the import replaces the whole project, so a resource only the gateway
+/// holds would be deleted.
+#[tokio::test]
+async fn release_drift_refuses_a_gateway_only_resource() {
+    let (repo, input) = two_releases();
+    let mut live = differing_live();
+    live.push((
+        "ignition/script-python/extra/resource.json",
+        SCRIPT_RESOURCE.as_bytes().to_vec(),
+    ));
+    live.push(("ignition/script-python/extra/code.py", CODE_V1.to_vec()));
+    let err = prepare_with(&repo, &live_project(&live), &input)
+        .await
+        .expect_err("drift refuses");
+    assert_eq!(
+        refused(&err),
+        (
+            "release_drift",
+            &[
+                "ignition/script-python/extra/code.py".to_string(),
+                "ignition/script-python/extra/resource.json".to_string()
+            ][..]
+        )
+    );
+}
+
+#[tokio::test]
+async fn release_drift_allowed_with_a_reason() {
+    let (repo, mut input) = two_releases();
+    input.allow_release_drift = Some("hotfix kept".to_string());
+    let result = prepare_with(&repo, &live_project(&edited_live()), &input)
+        .await
+        .expect("the reason lets it through");
+    assert_eq!(result.action, ProjectAction::Import);
+    let drift = &result.release_drift;
+    assert_eq!(drift.status, DriftStatus::Found);
+    assert_eq!(drift.allowed.as_deref(), Some("hotfix kept"));
+    assert_eq!(drift.files, [CODE_KEY]);
+    assert_eq!(drift.files_count, 1);
+    assert_eq!(drift.previous_release.as_deref(), Some("v1.0.0"));
     assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
     assert!(
-        result.warnings[0].contains(PROJECT) && result.warnings[0].contains("v1.0.0"),
+        result.warnings[0].contains("hotfix kept"),
         "{:?}",
         result.warnings
     );
-    // Not a refusal: the content equals the artifact and the release is the
-    // same, so the action is still `skip`.
-    assert_eq!(result.action, ProjectAction::Skip);
+}
 
-    // And an import over a drifted gateway still goes ahead.
-    let repo = checkout(&members);
-    put_record(&repo, "v0.9.0", &recorded);
-    let gateway = FakeProjects::new().with_project(PROJECT, None, false, &differing_live());
+/// An applied run keeps the reason in `run.json` beside the other override
+/// reasons; a run without the flag holds null.
+#[tokio::test]
+async fn release_drift_reason_is_recorded_in_run_json() {
+    for (live, reason) in [
+        (edited_live(), Some("hotfix kept")),
+        (differing_live(), None),
+    ] {
+        let (repo, mut input) = two_releases();
+        input.allow_release_drift = reason.map(str::to_string);
+        let gateway = live_project(&live);
+        let (loaded, prepared) = plan(&repo, &gateway, &input).await;
+        let result = run(&repo, &gateway, &input, &loaded, prepared, None)
+            .await
+            .expect("the run completes");
+        assert_eq!(result.outcome, ProjectOutcome::Imported);
+        let dir = repo
+            .repo
+            .join(result.run_dir.as_deref().expect("a run dir"));
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("run.json")).expect("run.json"))
+                .expect("json");
+        assert_eq!(
+            saved.get("allow_release_drift"),
+            Some(&serde_json::json!(reason))
+        );
+    }
+}
+
+/// The override's reason has the bounds of the other override flags.
+#[test]
+fn release_drift_reason_bounds() {
+    assert_override_reason_bounds("--allow-release-drift", |input, reason| {
+        input.allow_release_drift = Some(reason);
+    });
+}
+
+/// The unverifiable refusal names `tag`, and the same flag overrides it: the
+/// result then says the check was not made, and why.
+async fn assert_unverifiable(repo: &Checkout, mut input: ProjectsInput, tag: &str) {
+    let gateway = live_project(&edited_live());
+    let err = prepare_with(repo, &gateway, &input)
+        .await
+        .expect_err("an unreadable previous release refuses");
+    assert_eq!(
+        refused(&err),
+        ("release_drift_unverifiable", &[tag.to_string()][..])
+    );
+    assert!(
+        err.to_string().contains("--allow-release-drift <reason>"),
+        "{err}"
+    );
+    assert!(
+        err.hint().expect("hint").contains("git fetch --tags"),
+        "{err}"
+    );
+    assert_no_run(repo, &gateway, "an unverifiable refusal");
+
+    input.allow_release_drift = Some("tag lost".to_string());
+    let result = prepare_with(repo, &gateway, &input)
+        .await
+        .expect("the reason lets it through");
+    let drift = &result.release_drift;
+    assert_eq!(drift.status, DriftStatus::NotChecked);
+    assert_eq!(drift.reason.as_deref(), Some("previous_release_unreadable"));
+    assert_eq!(drift.previous_release.as_deref(), Some(tag));
+    assert_eq!(drift.allowed.as_deref(), Some("tag lost"));
+    assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+    assert!(
+        result.warnings[0].contains(tag) && result.warnings[0].contains("tag lost"),
+        "{:?}",
+        result.warnings
+    );
+}
+
+#[tokio::test]
+async fn release_drift_unverifiable_when_the_previous_tag_is_missing() {
+    let (repo, input) = two_releases();
+    put_record(&repo, "v0.9.0", &"b".repeat(64));
+    assert_unverifiable(&repo, input, "v0.9.0").await;
+}
+
+/// The tag is there and its tree is no project (no `project.json`).
+#[tokio::test]
+async fn release_drift_unverifiable_when_the_previous_tree_is_broken() {
+    let (repo, input) = two_releases();
+    tag_tree(&repo.repo, "v0.9.0", [("README.md", &b"not a project"[..])]);
+    put_record(&repo, "v0.9.0", &"b".repeat(64));
+    assert_unverifiable(&repo, input, "v0.9.0").await;
+}
+
+/// A git that fails is an error of its own, which the flag does not pass.
+#[tokio::test]
+async fn release_drift_git_failure_is_not_overridden() {
+    let repo = checkout(&base_members());
+    put_record(&repo, "v0.9.0", &"b".repeat(64));
+    let mut input = repo.input();
+    input.allow_release_drift = Some("not for this".to_string());
+    // `--repo` is no git checkout.
+    let err = prepare_with(&repo, &live_project(&edited_live()), &input)
+        .await
+        .expect_err("git fails");
+    assert_eq!(err.code(), "deploy_preflight_failed", "{err}");
+}
+
+#[tokio::test]
+async fn release_drift_not_checked_without_a_record() {
+    let repo = checkout(&base_members());
+    let result = prepare_with(
+        &repo,
+        &live_project(&edited_live()),
+        &first_change_input(&repo, Some("adopt")),
+    )
+    .await
+    .expect("a first deploy");
+    let drift = &result.release_drift;
+    assert_eq!(drift.status, DriftStatus::NotChecked);
+    assert_eq!(drift.reason.as_deref(), Some("no_release_record"));
+    assert_eq!(drift.previous_release, None);
+}
+
+/// The record names the release being deployed: one release on both sides.
+#[tokio::test]
+async fn release_drift_same_release_redeploy() {
+    let (repo, input) = two_releases();
+    let new = base_members();
+    tag_tree(&repo.repo, "v1.1.0", files_of(&new));
+    put_matching_record(&repo, "v1.1.0");
+    let result = prepare_with(&repo, &live_project(&new), &input)
+        .await
+        .expect("no drift");
+    assert_eq!(result.action, ProjectAction::Skip);
+    assert_eq!(result.release_drift.status, DriftStatus::None);
+
+    // The old content is drift now: the last deploy put v1.1.0 there.
+    let err = prepare_with(&repo, &live_project(&differing_live()), &input)
+        .await
+        .expect_err("drift refuses");
+    assert_eq!(
+        refused(&err),
+        ("release_drift", &[CODE_KEY.to_string()][..])
+    );
+}
+
+/// R5: the live project is what the record says was deployed, so git is not
+/// asked and `--repo` need not be a checkout.
+#[tokio::test]
+async fn release_drift_needs_no_git_when_live_is_the_recorded_release() {
+    let (repo, gateway) = recorded_import(0).await;
+    assert!(!repo.repo.join(".git").exists(), "no git checkout");
     let result = prepare(&repo, &gateway).await;
     assert_eq!(result.action, ProjectAction::Import);
-    assert_eq!(result.live_matches_last_deploy, Some(false));
-    assert_eq!(result.warnings.len(), 1);
+    assert_eq!(result.release_drift.status, DriftStatus::None);
+    assert_eq!(
+        result.release_drift.previous_release.as_deref(),
+        Some("v0.9.0")
+    );
+}
+
+/// The tag `--repo` holds for the recorded release is not what the record
+/// says was deployed: a warning naming the tag and both digests, and the
+/// report says so. Not a refusal: the comparison uses the tag.
+#[tokio::test]
+async fn release_drift_warns_when_the_previous_tag_is_not_what_was_deployed() {
+    let (repo, input) = two_releases();
+    let tag_sha = artifact_sha(&checkout(&differing_live()));
+    let recorded = "b".repeat(64);
+    put_record(&repo, "v1.0.0", &recorded);
+    // Live is v1.0.0's content, which the record does not name: the tag is
+    // read.
+    let result = prepare_with(&repo, &live_project(&differing_live()), &input)
+        .await
+        .expect("a mismatch is no refusal");
+    assert_eq!(result.action, ProjectAction::Import);
+    assert_eq!(result.release_drift.status, DriftStatus::None);
+    assert!(result.release_drift.previous_release_digest_mismatch);
+    assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+    let warning = &result.warnings[0];
+    assert!(
+        warning.contains("v1.0.0") && warning.contains(&tag_sha) && warning.contains(&recorded),
+        "{warning}"
+    );
+    let json = serde_json::to_value(&result).expect("json");
+    assert_eq!(
+        json["release_drift"]["previous_release_digest_mismatch"],
+        true
+    );
+
+    // The record names what the tag holds: no such warning, also when the
+    // tag is read and drift found.
+    put_record(&repo, "v1.0.0", &tag_sha);
+    let mut input = input;
+    input.allow_release_drift = Some("hotfix kept".to_string());
+    let result = prepare_with(&repo, &live_project(&edited_live()), &input)
+        .await
+        .expect("the reason lets it through");
+    assert_eq!(result.release_drift.status, DriftStatus::Found);
+    assert!(!result.release_drift.previous_release_digest_mismatch);
+    assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+    assert!(
+        !result.warnings[0].contains(&tag_sha),
+        "{:?}",
+        result.warnings
+    );
+}
+
+/// `--repo` is a subdirectory of the git repository (a CI `repo-dir`): the
+/// previous release is read from that subdirectory at its tag.
+#[tokio::test]
+async fn release_drift_reads_a_repo_in_a_subdirectory() {
+    let repo = checkout(&base_members());
+    let root = repo.repo.parent().expect("the scratch dir").to_path_buf();
+    let previous = differing_live();
+    let files: Vec<(String, &[u8])> = previous
+        .iter()
+        .map(|(rel, bytes)| (format!("repo/{rel}"), bytes.as_slice()))
+        .collect();
+    tag_tree(
+        &root,
+        "v1.0.0",
+        files.iter().map(|(rel, bytes)| (rel.as_str(), *bytes)),
+    );
+    assert!(
+        !repo.repo.join(".git").exists(),
+        "the git root is above --repo"
+    );
+    // Another digest than the live one: the comparison reads the tag.
+    put_record(&repo, "v1.0.0", &"b".repeat(64));
+    let mut input = repo.input();
+    input.release = "v1.1.0".to_string();
+
+    let result = prepare_with(&repo, &live_project(&previous), &input)
+        .await
+        .expect("live is v1.0.0");
+    assert_eq!(result.action, ProjectAction::Import);
+    assert_eq!(result.release_drift.status, DriftStatus::None);
+    assert_eq!(result.release_drift.reason, None);
 }
 
 /// The gateway holds what the record says it received: no warning.

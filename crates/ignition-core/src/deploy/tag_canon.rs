@@ -405,6 +405,22 @@ pub fn diff_properties(repo: &Value, live: &Value, path: &str, opts: CanonOpts) 
     out
 }
 
+/// The configuration properties in which the repo or release node `repo` and
+/// the live node `live` at provider-relative `path` differ: the one definition
+/// of "the same tag" the deploy plan ([`super::tag_plan::plan_provider`]) and
+/// the release drift check ([`super::release_drift::node_matches`]) share.
+///
+/// A runtime value never counts outside `_types_/` (R3-VK). Below it a
+/// member's `value` is the type's default, configuration, so it is compared.
+pub fn config_diff(repo: &Value, live: &Value, path: &str) -> Vec<String> {
+    let opts = CanonOpts {
+        strip_values: !in_types(path),
+        created: false,
+        exports: false,
+    };
+    diff_properties(repo, live, path, opts)
+}
+
 /// Whether two nodes are equal configuration: [`diff_properties`] is empty.
 pub fn nodes_equal(repo: &Value, live: &Value, path: &str, opts: CanonOpts) -> bool {
     diff_properties(repo, live, path, opts).is_empty()

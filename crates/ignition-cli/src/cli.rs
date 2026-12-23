@@ -958,6 +958,7 @@ pub enum DeployCommand {
                 "tags_sha256",
                 "allow_downgrade",
                 "allow_first_change",
+                "allow_release_drift",
                 "discard_gateway_changes",
                 "allow_git_sync_hazards",
                 "allow_destructive",
@@ -1022,6 +1023,14 @@ pub enum DeployCommand {
         /// release must equal the live project
         #[arg(long, value_name = "REASON")]
         allow_first_change: Option<String>,
+        /// Let the deploy overwrite live files and owned tags that equal
+        /// neither the release the gateway last received nor this one, with a
+        /// reason of 1 to 500 characters. It also lets the deploy go on when
+        /// that release's tag cannot be read from `--repo`. `--check` with the
+        /// flag lists them as `data.release_drift`. Without it both are
+        /// refused (`destructive_change_refused`, exit 2)
+        #[arg(long, value_name = "REASON")]
+        allow_release_drift: Option<String>,
         /// Let the deploy overwrite gateway repo work that is uncommitted,
         /// unpushed or not merged into the release, with a reason of 1 to 500
         /// characters. The run saves the live project first, keeps the

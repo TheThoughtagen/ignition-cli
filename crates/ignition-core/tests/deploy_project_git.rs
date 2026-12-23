@@ -1958,6 +1958,7 @@ mod published {
                 release: self.release.clone(),
                 allow_downgrade: false,
                 allow_first_change: Some("first deploy of the rig".to_string()),
+                allow_release_drift: None,
                 discard_gateway_changes: self.discard.clone(),
                 allow_git_sync_hazards: self.hazard_ack.clone(),
                 allow_destructive: false,
@@ -2499,6 +2500,125 @@ mod published {
         let json = serde_json::to_value(git).expect("json");
         assert!(json["expected_drift"].is_null());
         assert_eq!(json["expected_drift_complete"], false);
+    }
+
+    /// R3: a project the git module manages keeps its own gates, so the
+    /// release drift check does not run and says so.
+    #[tokio::test]
+    async fn release_drift_not_checked_for_a_git_managed_project() {
+        use ignition_core::deploy::release_drift::DriftStatus;
+        let rig = Rig::new();
+        let result = rig.check().await.expect("the check completes");
+        assert_eq!(result.release_drift.status, DriftStatus::NotChecked);
+        assert_eq!(result.release_drift.reason.as_deref(), Some("git_managed"));
+    }
+
+    /// The release record of `release` on the master's host. Its digest is no
+    /// live one, so judging the files reads the release's tag.
+    fn put_release_record(rig: &Rig, release: &str) {
+        let record = ignition_core::deploy::projects::ReleaseRecord {
+            schema_version: 1,
+            gateway: "capgw".to_string(),
+            project: PROJECT.to_string(),
+            release: release.to_string(),
+            artifact_sha256: "b".repeat(64),
+            run_id: "20261020T101500Z-ab12".to_string(),
+            deployed_at: "2026-10-20T10:15:00Z".to_string(),
+        };
+        put_file(
+            &rig.f.data_dir,
+            &format!("ign-deploy/capgw/projects/{PROJECT}/release.json"),
+            &String::from_utf8(record.to_bytes()).expect("utf-8"),
+        );
+    }
+
+    /// An adoptable repo holds no commit, so no git gate compares the live
+    /// project: the drift check compares the files.
+    #[tokio::test]
+    async fn release_drift_compares_the_files_of_an_adoptable_repo() {
+        use ignition_core::deploy::release_drift::DriftStatus;
+        let rig = adopting();
+        rig.f.with_git_yaml(&[(PROJECT, Some(ADOPT_BRANCH))]);
+        put_release_record(&rig, "v1.0.0");
+        let result = rig.check().await.expect("live is v1.0.0");
+        assert_eq!(result.release_drift.status, DriftStatus::None);
+        assert_eq!(result.release_drift.reason, None);
+
+        rig.f
+            .live_change(VIEW_MEMBER, "{\"root\":{\"live\":true}}\n");
+        rig.sync_live();
+        let err = refused_alike(&rig).await;
+        assert_eq!(
+            gate_of(&err),
+            ("release_drift", &[VIEW_MEMBER.to_string()][..], 1)
+        );
+    }
+
+    /// The git gates compare project files only, so the owned tags of a
+    /// git-managed project are judged against the two releases.
+    #[tokio::test]
+    async fn release_drift_compares_the_owned_tags_of_a_git_managed_project() {
+        use common::git_fixture::{provider_files, tag_tree};
+        use ignition_core::deploy::release_drift::DriftStatus;
+        let rig = Rig::tagged(true);
+        let tree = |documentation: &str, value: i64| {
+            serde_json::json!({"name":"","tagType":"Provider","tags":[
+                {"name":"_types_","tagType":"Folder"},
+                {"name":"Line1","tagType":"Folder","tags":[
+                    {"name":"Count","tagType":"AtomicTag","dataType":"Int4",
+                     "valueSource":"memory","value":value,"defaultValue":1,
+                     "documentation":documentation}
+                ]}
+            ]})
+        };
+        let project = members_of(&rig.f.project_dir());
+        let tags = provider_files(&tree("old", 9), PROVIDER);
+        tag_tree(
+            &rig.repo,
+            "v1.0.1",
+            project
+                .iter()
+                .map(|(rel, bytes)| (rel.as_str(), &bytes[..]))
+                .chain(tags.iter().map(|(rel, bytes)| (rel.as_str(), &bytes[..]))),
+        );
+        put_release_record(&rig, "v1.0.1");
+
+        rig.gateway.set_tag_tree(PROVIDER, tree("old", 42));
+        let result = rig.check().await.expect("a value is no configuration");
+        assert_eq!(result.release_drift.status, DriftStatus::None);
+        assert_eq!(result.release_drift.reason.as_deref(), Some("git_managed"));
+
+        rig.gateway.set_tag_tree(PROVIDER, tree("edited", 9));
+        let err = refused_alike(&rig).await;
+        assert_eq!(
+            gate_of(&err),
+            (
+                "release_drift",
+                &[format!("tag:{PROVIDER}/Line1/Count")][..],
+                1
+            )
+        );
+    }
+
+    /// The import writes the master's project files, so only the master's
+    /// git gates can stand in for comparing them. A pair whose master holds no
+    /// `.git` and whose backup is managed gets its files compared here: the
+    /// backup's gates, passed with `--discard-gateway-changes`, do not excuse
+    /// them.
+    #[tokio::test]
+    async fn release_drift_compares_the_files_when_only_the_backup_is_managed() {
+        let mut rig = pair();
+        rig.discard = Some(REASON.to_string());
+        std::fs::remove_dir_all(rig.f.git_dir()).expect("the master holds no .git");
+        put_release_record(&rig, "v1.0.0");
+        rig.f
+            .live_change(VIEW_MEMBER, "{\"root\":{\"live\":true}}\n");
+        rig.sync_live();
+        let err = refusal(rig.check().await);
+        assert_eq!(
+            gate_of(&err),
+            ("release_drift", &[VIEW_MEMBER.to_string()][..], 1)
+        );
     }
 
     #[tokio::test]

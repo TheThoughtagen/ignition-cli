@@ -1333,6 +1333,9 @@ fn destructive_change_refused_text(gate: &str, keys: &[String], count: usize) ->
         ),
         "downgrade" => ("--allow-downgrade", "deploy projects"),
         "first_deploy" => ("--allow-first-change <reason>", "deploy projects"),
+        "release_drift" | "release_drift_unverifiable" => {
+            ("--allow-release-drift <reason>", "deploy projects")
+        }
         // 26-20 (D-02): a removal is deleted through the tag-delete route.
         "tag_removal" => ("--allow-destructive", "deploy projects"),
         _ => ("--allow-destructive", "apply"),
@@ -1842,6 +1845,7 @@ impl CoreError {
                     || reason.starts_with("--artifact-sha256 ")
                     || reason.starts_with("--release ")
                     || reason.starts_with("--allow-first-change ")
+                    || reason.starts_with("--allow-release-drift ")
                     || reason.starts_with("deploy projects needs --artifact-sha256")
                     || reason.starts_with("--tags-sha256 ")
                     || reason.starts_with("deploy projects needs --tags-sha256")
@@ -2241,6 +2245,19 @@ impl CoreError {
                 "first_deploy" => "this is the first deploy of the project, or of an owned tag \
                      provider, by this tool and it would change what the gateway runs; release \
                      what the gateway runs first, or rerun with --allow-first-change and a reason"
+                    .to_string(),
+                "release_drift" => "the live files and tags named above equal neither the \
+                     release the gateway last received nor this one; put what the gateway \
+                     holds into the release, or rerun with --allow-release-drift and a reason \
+                     of 1 to 500 characters to overwrite them; nothing was written"
+                    .to_string(),
+                "release_drift_unverifiable" => "the release the gateway last received, named \
+                     above, cannot be read from the --repo checkout, so live files and tags \
+                     that equal neither release cannot be found; when its tag is missing \
+                     there, run git fetch --tags in --repo and try again; when the tag is \
+                     there, its files are not a project this version can read; to deploy \
+                     without the comparison, rerun with --allow-release-drift and a reason \
+                     of 1 to 500 characters; nothing was written"
                     .to_string(),
                 "tag_removal" => "the previous deploy of this project placed the tags named \
                      above and the repo no longer holds them; review them with --check, then \
@@ -4262,6 +4279,7 @@ mod tests {
             "--artifact-sha256 must be 64 lowercase hex characters",
             "--release <tag>: not a semver tag (for example v1.4.0)",
             "--allow-first-change <reason>: the reason is 1 to 500 characters",
+            "--allow-release-drift <reason>: the reason is 1 to 500 characters",
             "deploy projects needs --artifact-sha256 when --json is given",
             "--tags-sha256 must be 64 lowercase hex characters",
             "deploy projects needs --tags-sha256 when --json is given",
@@ -5012,6 +5030,33 @@ mod tests {
         for hint in &hints {
             assert!(!hint.contains("ign "), "{hint}");
             assert!(!hint.contains("--allow-destructive"), "{hint}");
+        }
+        // Both release drift gates pass with the one flag; each hint says what
+        // else helps.
+        for (gate, key, helps) in [
+            ("release_drift", "a/code.py", "into the release"),
+            ("release_drift_unverifiable", "v1.0.0", "git fetch --tags"),
+        ] {
+            let err = CoreError::DestructiveChangeRefused {
+                gate: gate.into(),
+                keys: vec![key.into()],
+                count: 1,
+            };
+            let shown = err.to_string();
+            assert!(
+                shown.contains(gate)
+                    && shown.contains(key)
+                    && shown.contains("deploy projects needs --allow-release-drift <reason>"),
+                "{shown}"
+            );
+            let hint = err.hint().expect("hint");
+            assert!(
+                hint.contains("--allow-release-drift") && hint.contains(helps),
+                "{hint}"
+            );
+            assert!(!hint.contains("ign "), "{hint}");
+            // A provider first owned now may differ from before any deploy.
+            assert!(!hint.contains("after that deploy"), "{hint}");
         }
         // 26-20 (D-02): `tag_removal` passes with `--allow-destructive` on
         // `deploy projects`, and its hint names the review and the route.
