@@ -1,0 +1,750 @@
+name: ign deploy projects rehearse
+description: >-
+  Rehearse the tag steps of one Ignition project deploy on a disposable gateway: runs
+  `ign deploy projects --rehearse`, which only reads the production environment (GET requests) and
+  writes to the rehearsal gateway alone, then uploads the rehearsal record as an artifact for the
+  deploy-projects-apply action (its rehearsal-id and rehearsal-artifact inputs). A red rehearsal
+  fails the job after the artifact is uploaded. Run it in a job without `environment:`; it takes the
+  environment's read-only token and a token for the rehearsal gateway, never a production write token.
+
+inputs:
+  env:
+    description: Environment name; selects targets/<env>.yaml below targets-dir and the entry in deploy/project.yaml. This is the production environment whose live tags are rehearsed; it is only read.
+    required: true
+  ign-version:
+    description: ign release tag to install, for example v1.6.0.
+    required: true
+  release:
+    description: Release tag being deployed, for example v1.4.0 (github.ref_name of a v* tag).
+    required: true
+  master-profile:
+    description: ign profile name of the master gateway of env (the profile its targets file names). Only read.
+    required: true
+  master-url:
+    description: Gateway URL of the master profile.
+    required: true
+  check-token:
+    description: Read-only API token for env's gateway. Never the write token.
+    required: true
+  rehearsal-env:
+    description: Environment name of the rehearsal target (targets/<rehearsal-env>.yaml, which declares rehearsal true); it must differ from env.
+    required: true
+  rehearsal-profile:
+    description: ign profile name of the rehearsal gateway (the profile the rehearsal target's nodes.master names). It must differ from master-profile.
+    required: true
+  rehearsal-url:
+    description: Gateway URL of the rehearsal profile.
+    required: true
+  rehearsal-token:
+    description: API token for the rehearsal gateway, which this run wipes and re-seeds. Never a token of env's gateway.
+    required: true
+  rehearsal-ssl-verify:
+    description: Verify the rehearsal gateway's TLS certificate (exactly true or false).
+    required: false
+    default: 'true'
+  allow-first-change:
+    description: "A reason (passed to ign as --allow-first-change) to rehearse the first tag change of a project that has no release record yet. Empty passes nothing. It must not start with '-'."
+    required: false
+    default: ''
+  artifact-suffix:
+    description: "A discriminator for the artifact name ign-rehearsal-<env>[-<suffix>]-<run id>-<attempt>. Set a different one for each rehearsal of the same env in one workflow run (two projects, two repo-dirs, a matrix): the artifact upload rejects a second artifact with the same name. Empty, or 1 to 40 characters of letters, digits, dot, underscore and hyphen, starting with a letter or digit."
+    required: false
+    default: ''
+  targets-token:
+    description: Token with contents read on targets-repository only.
+    required: true
+  git-token:
+    description: "A token with read access to the project repo's remote over https, used only by ign's own git reads of that remote (the gateway repo's origin); ign scopes it to that remote's host. Leave it empty for an ssh remote, where the runner needs ssh access instead. It reaches ign only as the step environment variable IGNITION_GIT_TOKEN."
+    required: false
+    default: ''
+  repo-dir:
+    description: Project repo root, relative to the project checkout.
+    required: false
+    default: .
+  targets-repository:
+    description: Repository holding targets/<env>.yaml, targets/<rehearsal-env>.yaml and the known_hosts files, as owner/name.
+    required: false
+    default: WhiskeyHouse/whk-onprem-infra-iac
+  targets-ref:
+    description: Branch, tag or commit of targets-repository to read. Give the commit the check action reported as targets_sha, so the rehearsal reads the targets the apply will.
+    required: false
+    default: main
+  targets-dir:
+    description: Folder of targets-repository that holds targets/ (the --targets directory).
+    required: false
+    default: ignition
+  ssl-verify:
+    description: Verify env's gateway TLS certificate (exactly true or false).
+    required: false
+    default: 'true'
+  verify-attestation:
+    description: "When exactly true, also verify the GitHub build-provenance attestation of the downloaded ign release asset with gh attestation verify, after the sha256 check and before the asset is extracted or run. Exactly true or false. It needs gh on the runner's PATH and a release built after attestations were added; v1.6.0-rc.2 and earlier have none. The sha256 check always runs."
+    required: false
+    default: 'false'
+  ssh-key-env:
+    description: "Name of the environment variable that a target's nodes.*.ssh.key_env names, for example DEPLOY_SSH_KEY. It must not be PATH, HOME, BASH_ENV, ENV, IFS, SHELLOPTS, PS4 or CDPATH, and must not start with GITHUB_, RUNNER_, ACTIONS_, IGNITION_, IGN_, LD_ or DYLD_. Receives the check-ssh-key input."
+    required: false
+    default: ''
+  check-ssh-key:
+    description: Private key text for the ssh nodes this run reads or rehearses on (the .git probe and the release-record read of env, and the rehearsal target when it is ssh). Never the apply key.
+    required: false
+    default: ''
+
+outputs:
+  rehearsal_id:
+    description: Id of the rehearsal (data.rehearsal.id), in the shape ign mints (YYYYMMDDTHHMMSSZ- and six lowercase hex characters); pass it to the apply action as rehearsal-id. Empty unless ign reported a rehearsal with that id (green or red), and empty for a green rehearsal whose record is not in the artifact.
+    value: ${{ steps.report.outputs.rehearsal_id }}
+  verdict:
+    description: green or red (data.rehearsal.verdict); empty when ign reported no rehearsal.
+    value: ${{ steps.report.outputs.verdict }}
+  failed_at:
+    description: Where a red rehearsal failed (seed, forward or rollback); empty for a green one.
+    value: ${{ steps.report.outputs.failed_at }}
+  tags_sha256:
+    description: The data.rehearsal.tags_sha256 of the rehearsal (64 lowercase hex), the tag hash the rehearsal proved; compare it with the check action's tags_sha256.
+    value: ${{ steps.report.outputs.tags_sha256 }}
+  artifact_name:
+    description: Name of the uploaded artifact, ign-rehearsal-<env>[-<suffix>]-<run id>-<attempt>. Download it and pass its directory to the apply action as rehearsal-artifact.
+    value: ${{ steps.artifact.outputs.name }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check the rehearsal inputs
+      shell: bash
+      env:
+        IGN_ENV: ${{ inputs.env }}
+        IGN_REHEARSAL_ENV: ${{ inputs.rehearsal-env }}
+      run: |
+        # >>> body:rehearse-inputs
+        set -euo pipefail
+        fail() { echo "::error::$*"; exit 1; }
+        [[ "$IGN_ENV" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || fail "env must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+        [[ "$IGN_REHEARSAL_ENV" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || fail "rehearsal-env must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+        [ "$IGN_REHEARSAL_ENV" != "$IGN_ENV" ] \
+          || fail "rehearsal-env must differ from env: a rehearsal never runs on the environment it rehearses"
+        echo "rehearsing $IGN_ENV on $IGN_REHEARSAL_ENV"
+        # <<< body:rehearse-inputs
+
+    - name: Name the rehearsal artifact
+      id: artifact
+      shell: bash
+      env:
+        IGN_ENV: ${{ inputs.env }}
+        IGN_ARTIFACT_SUFFIX: ${{ inputs.artifact-suffix }}
+        IGN_RUN_ID: ${{ github.run_id }}
+        IGN_RUN_ATTEMPT: ${{ github.run_attempt }}
+      run: |
+        # >>> body:artifact-name
+        set -euo pipefail
+        fail() { echo "::error::$*"; exit 1; }
+        [[ "$IGN_ARTIFACT_SUFFIX" =~ ^([A-Za-z0-9][A-Za-z0-9._-]{0,39})?$ ]] \
+          || fail "artifact-suffix must be empty or 1 to 40 characters of letters, digits, dot, underscore and hyphen, starting with a letter or digit"
+        name="ign-rehearsal-$IGN_ENV"
+        if [ -n "$IGN_ARTIFACT_SUFFIX" ]; then name="$name-$IGN_ARTIFACT_SUFFIX"; fi
+        echo "name=$name-$IGN_RUN_ID-$IGN_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+        # <<< body:artifact-name
+
+    - name: Check targets inputs
+      shell: bash
+      env:
+        IGN_TARGETS_REPOSITORY: ${{ inputs.targets-repository }}
+        IGN_TARGETS_REF: ${{ inputs.targets-ref }}
+        IGN_TARGETS_DIR_INPUT: ${{ inputs.targets-dir }}
+        IGN_TARGETS_CHECKOUT: targets
+        IGN_TARGETS_REQUIRED: 'true'
+        IGN_TARGETS_TOKEN: ${{ inputs.targets-token }}
+      run: |
+        # >>> body:targets-args
+        # >>> shared:targets-args
+        set -euo pipefail
+        fail() { echo "::error::$*"; exit 1; }
+        if [ -z "$IGN_TARGETS_REPOSITORY" ]; then
+          [ "$IGN_TARGETS_REQUIRED" != "true" ] || fail "targets-repository must not be empty"
+          exit 0
+        fi
+        [[ "$IGN_TARGETS_REPOSITORY" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,100}$ ]] \
+          || fail "targets-repository must be owner/name"
+        [[ "$IGN_TARGETS_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ ]] \
+          || fail "targets-ref must be a branch, tag or commit name"
+        dir="$IGN_TARGETS_DIR_INPUT"
+        case "$dir" in
+          ''|-*|/*|?:*|*\\*|*[[:space:][:cntrl:]]*) fail "targets-dir must be a non-empty relative path without whitespace or backslashes" ;;
+        esac
+        case "/$dir/" in
+          */../*|*/./*|*//*) fail "targets-dir must not contain empty, . or .. segments" ;;
+        esac
+        [ -n "${IGN_TARGETS_TOKEN:-}" ] \
+          || fail "the IGN_TARGETS_TOKEN secret is empty; targets-repository needs a read-only token for that repository"
+        echo "IGN_TARGETS_DIR=$IGN_TARGETS_CHECKOUT/${dir%/}" >> "$GITHUB_ENV"
+        echo "targets: $IGN_TARGETS_REPOSITORY@$IGN_TARGETS_REF folder $dir"
+        # <<< shared:targets-args
+        # <<< body:targets-args
+
+    - name: Checkout project
+      uses: actions/checkout@v7
+      env:
+        GIT_CONFIG_COUNT: '1'
+        GIT_CONFIG_KEY_0: core.autocrlf
+        GIT_CONFIG_VALUE_0: 'false'
+      with:
+        path: project
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Checkout targets
+      uses: actions/checkout@v7
+      env:
+        GIT_CONFIG_COUNT: '1'
+        GIT_CONFIG_KEY_0: core.autocrlf
+        GIT_CONFIG_VALUE_0: 'false'
+      with:
+        repository: ${{ inputs.targets-repository }}
+        ref: ${{ inputs.targets-ref }}
+        token: ${{ inputs.targets-token }}
+        path: targets
+        sparse-checkout: ${{ inputs.targets-dir }}
+        persist-credentials: false
+
+    - name: Install ign
+      shell: bash
+      env:
+        IGN_VERSION: ${{ inputs.ign-version }}
+        IGN_RELEASE_BASE: https://github.com/TheThoughtagen/ignition-cli/releases/download
+        IGN_VERIFY_ATTESTATION: ${{ inputs.verify-attestation }}
+        GH_TOKEN: ${{ inputs.verify-attestation == 'true' && github.token || '' }}
+      run: |
+        # >>> body:install-ign
+        # >>> shared:install-ign
+        set -euo pipefail
+        tag="${IGN_VERSION}"
+        if ! [[ "$tag" =~ ^v[0-9]+(\.[0-9]+){1,2}(-[0-9A-Za-z.]+)?$ ]]; then
+          echo "::error::ign-version is not a release tag such as v1.6.0"
+          exit 1
+        fi
+        # The mode comes from IGN_VERIFY_ATTESTATION: unset means false (deploy-plan.yml and
+        # deploy-apply.yml never set it), set but empty is refused.
+        attest="${IGN_VERIFY_ATTESTATION-false}"
+        case "$attest" in
+          true|false) ;;
+          *)
+            echo "::error::verify-attestation must be exactly true or false"
+            exit 1
+            ;;
+        esac
+        if [ "$attest" = "true" ] && ! command -v gh > /dev/null 2>&1; then
+          echo "::error::verify-attestation is true but the GitHub CLI (gh) is not on PATH"
+          exit 1
+        fi
+        case "${RUNNER_OS:-}/${RUNNER_ARCH:-}" in
+          Linux/X64) target=x86_64-unknown-linux-gnu; ext=tar.gz; bin=ign ;;
+          Linux/ARM64) target=aarch64-unknown-linux-gnu; ext=tar.gz; bin=ign ;;
+          Windows/X64) target=x86_64-pc-windows-msvc; ext=zip; bin=ign.exe ;;
+          *)
+            echo "::error::no ign release asset for runner OS '${RUNNER_OS:-}' and arch '${RUNNER_ARCH:-}'"
+            exit 1
+            ;;
+        esac
+        root="$RUNNER_TEMP"
+        if [ "$RUNNER_OS" = "Windows" ]; then root="$(cygpath -u "$RUNNER_TEMP")"; fi
+        dir="$root/ign-install"
+        rm -rf "$dir"
+        mkdir -p "$dir"
+        asset="ign-${tag}-${target}.${ext}"
+        url="${IGN_RELEASE_BASE}/${tag}/${asset}"
+        curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$dir/$asset" "$url"
+        curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$dir/$asset.sha256" "$url.sha256"
+        line="$(head -n 1 "$dir/$asset.sha256" | tr -d '\r')"
+        want="${line%%[[:space:]]*}"
+        name="${line#"$want"}"
+        name="${name#"${name%%[![:space:]]*}"}"
+        name="${name#\*}"
+        if ! [[ "$want" =~ ^[0-9a-f]{64}$ ]] || [ "$name" != "$asset" ]; then
+          echo "::error::$asset.sha256 is not '<64 lowercase hex>  $asset'"
+          exit 1
+        fi
+        have="$(sha256sum "$dir/$asset" | cut -d ' ' -f 1)"
+        if [ "$have" != "$want" ]; then
+          echo "::error::checksum mismatch for $asset: published $want, downloaded $have"
+          exit 1
+        fi
+        if [ "$attest" = "true" ]; then
+          if ! gh attestation verify "$dir/$asset" --repo TheThoughtagen/ignition-cli --signer-workflow TheThoughtagen/ignition-cli/.github/workflows/release.yml --source-ref "refs/tags/$tag" --deny-self-hosted-runners; then
+            echo "::error::$asset has no build-provenance attestation from TheThoughtagen/ignition-cli's release.yml, built on a GitHub-hosted runner from refs/tags/$tag, that verifies; releases up to v1.6.0-rc.2 have none"
+            exit 1
+          fi
+          echo "verified the build-provenance attestation of $asset"
+        fi
+        # The downloaded binary must never see the token.
+        unset GH_TOKEN
+        mkdir -p "$dir/x"
+        if [ "$ext" = "tar.gz" ]; then
+          tar -xzf "$dir/$asset" -C "$dir/x"
+        elif command -v unzip > /dev/null 2>&1; then
+          rc=0
+          unzip -q "$dir/$asset" -d "$dir/x" || rc=$?
+          if [ "$rc" -gt 1 ]; then exit "$rc"; fi
+        else
+          IGN_ZIP="$(cygpath -w "$dir/$asset")"
+          IGN_DEST="$(cygpath -w "$dir/x")"
+          export IGN_ZIP IGN_DEST
+          # shellcheck disable=SC2016
+          powershell.exe -NoProfile -NonInteractive -Command 'Expand-Archive -LiteralPath $env:IGN_ZIP -DestinationPath $env:IGN_DEST -Force'
+        fi
+        bin_path="$dir/x/ign-${tag}-${target}/$bin"
+        if [ ! -f "$bin_path" ] || [ -L "$bin_path" ]; then
+          echo "::error::$asset does not contain ign-${tag}-${target}/$bin as a regular file"
+          exit 1
+        fi
+        if [ "$RUNNER_OS" != "Windows" ]; then chmod +x "$bin_path"; fi
+        "$bin_path" --version
+        echo "IGN_BIN=$bin_path" >> "$GITHUB_ENV"
+        # <<< shared:install-ign
+        # <<< body:install-ign
+
+
+    - name: Write ign config
+      shell: bash
+      env:
+        IGN_MASTER_PROFILE: ${{ inputs.master-profile }}
+        IGN_MASTER_URL: ${{ inputs.master-url }}
+        IGN_MASTER_SSL_VERIFY: ${{ inputs.ssl-verify }}
+        IGN_REHEARSAL_PROFILE: ${{ inputs.rehearsal-profile }}
+        IGN_REHEARSAL_URL: ${{ inputs.rehearsal-url }}
+        IGN_REHEARSAL_SSL_VERIFY: ${{ inputs.rehearsal-ssl-verify }}
+      run: |
+        # >>> body:write-config
+        # The check action's write-config block, with the rehearsal gateway as its
+        # second profile and a verify flag for each profile. The file holds a url and
+        # the flag per profile and nothing secret.
+        set -euo pipefail
+        fail() { echo "::error::$*"; exit 1; }
+        name_re='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+        upper() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | tr -c 'A-Z0-9' '_'; }
+        url_ok() {
+          case "$1" in
+            http://*|https://*) ;;
+            *) return 1 ;;
+          esac
+          case "$1" in
+            *[[:space:][:cntrl:]\"\'\\]*) return 1 ;;
+          esac
+          return 0
+        }
+        case "$IGN_MASTER_SSL_VERIFY" in
+          true|false) ;;
+          *) fail "ssl-verify must be exactly true or false" ;;
+        esac
+        case "$IGN_REHEARSAL_SSL_VERIFY" in
+          true|false) ;;
+          *) fail "rehearsal-ssl-verify must be exactly true or false" ;;
+        esac
+        for pair in MASTER REHEARSAL; do
+          pname="IGN_${pair}_PROFILE"
+          purl="IGN_${pair}_URL"
+          if [ -z "${!pname}" ] || [ -z "${!purl}" ]; then
+            fail "${pair,,}-profile and ${pair,,}-url are both required"
+          fi
+          [[ "${!pname}" =~ $name_re ]] || fail "${pair,,}-profile must match $name_re"
+          url_ok "${!purl}" || fail "${pair,,}-url must be an http(s) URL without whitespace, quotes, backslashes or control characters"
+        done
+        if [ "$(upper "$IGN_MASTER_PROFILE")" = "$(upper "$IGN_REHEARSAL_PROFILE")" ]; then
+          fail "rehearsal-profile must differ from master-profile"
+        fi
+        root="$RUNNER_TEMP"
+        if [ "$RUNNER_OS" = "Windows" ]; then root="$(cygpath -u "$RUNNER_TEMP")"; fi
+        cfg_dir="$root/ign-config"
+        rm -rf "$cfg_dir"
+        mkdir -p "$cfg_dir"
+        cfg="$cfg_dir/config.toml"
+        : > "$cfg"
+        printf '[profiles."%s"]\nurl = "%s"\nssl_verify = %s\n\n' "$IGN_MASTER_PROFILE" "$IGN_MASTER_URL" "$IGN_MASTER_SSL_VERIFY" >> "$cfg"
+        printf '[profiles."%s"]\nurl = "%s"\nssl_verify = %s\n\n' "$IGN_REHEARSAL_PROFILE" "$IGN_REHEARSAL_URL" "$IGN_REHEARSAL_SSL_VERIFY" >> "$cfg"
+        echo "profiles: $IGN_MASTER_PROFILE, $IGN_REHEARSAL_PROFILE"
+        cfg_native="$cfg"
+        if [ "$RUNNER_OS" = "Windows" ]; then cfg_native="$(cygpath -w "$cfg")"; fi
+        echo "IGNITION_CLI_CONFIG=$cfg_native" >> "$GITHUB_ENV"
+        # <<< body:write-config
+
+    - name: Run ign deploy projects --rehearse
+      id: run
+      shell: bash
+      env:
+        GIT_CONFIG_COUNT: '1'
+        GIT_CONFIG_KEY_0: core.autocrlf
+        GIT_CONFIG_VALUE_0: 'false'
+        IGN_ENV: ${{ inputs.env }}
+        IGN_RELEASE: ${{ inputs.release }}
+        IGN_REPO_DIR: ${{ inputs.repo-dir }}
+        IGN_SSH_KEY_ENV: ${{ inputs.ssh-key-env }}
+        IGN_MASTER_PROFILE: ${{ inputs.master-profile }}
+        IGN_REHEARSAL_ENV: ${{ inputs.rehearsal-env }}
+        IGN_REHEARSAL_PROFILE: ${{ inputs.rehearsal-profile }}
+        IGN_ALLOW_FIRST_CHANGE: ${{ inputs.allow-first-change }}
+        IGN_SSH_KEY: ${{ inputs.check-ssh-key }}
+        IGN_MASTER_TOKEN: ${{ inputs.check-token }}
+        IGN_REHEARSAL_TOKEN: ${{ inputs.rehearsal-token }}
+        IGNITION_GIT_TOKEN: ${{ inputs.git-token }}
+      run: |
+        # >>> body:run-rehearse
+        # The check action's ign-env block, with the rehearsal gateway's token where
+        # the backup's was: the same unset list, the same ssh handling.
+        set -uo pipefail
+        fail() { echo "::error::$*"; exit 1; }
+        upper() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | tr -c 'A-Z0-9' '_'; }
+        root="$RUNNER_TEMP"
+        if [ "$RUNNER_OS" = "Windows" ]; then root="$(cygpath -u "$RUNNER_TEMP")"; fi
+        [[ "$IGN_ENV" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || fail "env must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+        case "$IGN_REPO_DIR" in
+          ''|-*) fail "repo-dir must be a non-empty path that does not start with '-'" ;;
+        esac
+        for v in IGNITION_TOKEN IGNITION_USER IGNITION_PASSWORD IGNITION_PROFILE IGNITION_YES IGNITION_JSON; do
+          unset "$v"
+        done
+        while IFS= read -r v; do
+          unset "$v"
+        done < <(compgen -v IGNITION_TOKEN_ || true)
+        # The tagDelete caller pair (26-REVIEW IN-04): never taken from the
+        # runner's environment.
+        while IFS= read -r v; do
+          unset "$v"
+        done < <(compgen -v IGNITION_TAG_DELETE_ || true)
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          sysroot="$(cygpath -u "${SYSTEMROOT:-C:/Windows}")"
+          PATH="$sysroot/System32/OpenSSH:$PATH"
+          export PATH
+          ssh_ver="$(ssh -V 2>&1 || true)"
+          case "$ssh_ver" in
+            *OpenSSH_for_Windows*) ;;
+            *)
+              if [ -n "${IGN_SSH_KEY_ENV:-}" ]; then
+                fail "ssh target needs the Win32-OpenSSH client in System32\\OpenSSH; ssh -V reported a different client"
+              fi
+              echo "::warning::the Win32-OpenSSH client was not found in System32\\OpenSSH; ssh targets will fail"
+              ;;
+          esac
+        fi
+        setup_token() {
+          local profile="$1" token="$2" label="$3" var
+          if [ -z "$token" ]; then return 0; fi
+          [ -n "$profile" ] || fail "$label was provided but its profile input is empty"
+          var="IGNITION_TOKEN_$(upper "$profile")"
+          export "$var=$token"
+        }
+        if [ -n "${IGN_MASTER_PROFILE:-}" ] && [ -n "${IGN_REHEARSAL_PROFILE:-}" ] \
+          && [ "$(upper "$IGN_MASTER_PROFILE")" = "$(upper "$IGN_REHEARSAL_PROFILE")" ]; then
+          fail "master-profile and rehearsal-profile map to the same IGNITION_TOKEN_ variable"
+        fi
+        setup_token "${IGN_MASTER_PROFILE:-}" "${IGN_MASTER_TOKEN:-}" IGN_MASTER_TOKEN
+        setup_token "${IGN_REHEARSAL_PROFILE:-}" "${IGN_REHEARSAL_TOKEN:-}" IGN_REHEARSAL_TOKEN
+        if [ -n "${IGN_SSH_KEY:-}" ] && [ -z "${IGN_SSH_KEY_ENV:-}" ]; then
+          fail "IGN_SSH_KEY was provided but the ssh-key-env input is empty"
+        fi
+        if [ -n "${IGN_SSH_KEY_ENV:-}" ]; then
+          [[ "$IGN_SSH_KEY_ENV" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || fail "ssh-key-env must be an environment variable name"
+          case "$IGN_SSH_KEY_ENV" in
+            PATH|HOME|BASH_ENV|ENV|IFS|SHELLOPTS|PS4|CDPATH|GITHUB_*|RUNNER_*|ACTIONS_*|IGNITION_*|IGN_*|LD_*|DYLD_*)
+              fail "ssh-key-env names a reserved environment variable"
+              ;;
+          esac
+          [ -n "${IGN_SSH_KEY:-}" ] || fail "ssh-key-env is set but the check-ssh-key input is empty"
+          export "$IGN_SSH_KEY_ENV=$IGN_SSH_KEY"
+        fi
+        unset IGN_MASTER_TOKEN IGN_REHEARSAL_TOKEN IGN_SSH_KEY
+        out="$root/ign-out"
+        rm -rf "$out"
+        mkdir -p "$out"
+        if ! [[ "$IGN_RELEASE" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$ ]]; then
+          fail "release must be a tag such as v1.4.0"
+        fi
+        case "$IGN_REPO_DIR" in
+          /*|?:*|*\\*) fail "repo-dir must be a relative path inside the project checkout" ;;
+        esac
+        case "/$IGN_REPO_DIR/" in
+          */../*) fail "repo-dir must be a relative path inside the project checkout" ;;
+        esac
+        case "${IGN_ALLOW_FIRST_CHANGE:-}" in
+          -*) fail "allow-first-change must be a reason that does not start with '-'" ;;
+        esac
+        master_var="IGNITION_TOKEN_$(upper "${IGN_MASTER_PROFILE:-}")"
+        if [ -z "${IGN_MASTER_PROFILE:-}" ] || [ -z "${!master_var:-}" ]; then
+          fail "the check-token input is empty or master-profile is not set; the rehearsal reads the environment with a read-only gateway token"
+        fi
+        rehearsal_var="IGNITION_TOKEN_$(upper "${IGN_REHEARSAL_PROFILE:-}")"
+        if [ -z "${IGN_REHEARSAL_PROFILE:-}" ] || [ -z "${!rehearsal_var:-}" ]; then
+          fail "the rehearsal-token input is empty or rehearsal-profile is not set; the rehearsal writes to its gateway with this token"
+        fi
+        if [ -z "${IGN_TARGETS_DIR:-}" ] || [ ! -d "$IGN_TARGETS_DIR" ] || [ -L "$IGN_TARGETS_DIR" ]; then
+          fail "the targets checkout has no folder at targets-dir"
+        fi
+        if ! command -v git > /dev/null 2>&1; then
+          fail "git is required on PATH: deploy projects checks that .ign/ is git-ignored"
+        fi
+        repo="project/$IGN_REPO_DIR"
+        first_change_args=()
+        if [ -n "${IGN_ALLOW_FIRST_CHANGE:-}" ]; then
+          first_change_args=(--allow-first-change "$IGN_ALLOW_FIRST_CHANGE")
+        fi
+        # The stage step takes only what ign writes after this point.
+        touch "$out/.rehearse-start"
+        set +e
+        "$IGN_BIN" deploy projects --env "$IGN_ENV" --release "$IGN_RELEASE" \
+          --repo "$repo" --targets "$IGN_TARGETS_DIR" --rehearse "$IGN_REHEARSAL_ENV" \
+          ${first_change_args[@]+"${first_change_args[@]}"} \
+          --yes --json \
+          > "$out/rehearse.stdout.json" 2> "$out/rehearse.stderr.json"
+        rc=$?
+        set -e
+        echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
+        exit 0
+        # <<< body:run-rehearse
+
+    - name: Stage rehearsal record
+      if: always()
+      shell: bash
+      env:
+        IGN_REPO_DIR: ${{ inputs.repo-dir }}
+      run: |
+        # >>> body:stage
+        # The artifact holds exactly: the record, at the path ign wrote it below .ign/
+        # (deploy/<gateway>/rehearsals/<id>.json, where the apply action looks for it);
+        # the rehearsal run's run.json, result.json and events.ndjson, under
+        # rehearsal-run/ and not below deploy/ (the apply action copies deploy/ into the
+        # .ign/ of its checkout, and a run directory has no place there); and ign's two
+        # envelopes at the root. Files are copied by name, never a tree: the run
+        # directory also holds tag pre-images.
+        set -euo pipefail
+        fail() { echo "::error::$*"; exit 1; }
+        # RunId::generate_at in crates/ignition-core/src/deploy/apply/run_store.rs mints
+        # every rehearsal id: six lowercase hex characters after the timestamp.
+        id_re='^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$'
+        rec_re='^deploy/[^/[:cntrl:]]+/rehearsals/[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}\.json$'
+        root="$RUNNER_TEMP"
+        if [ "$RUNNER_OS" = "Windows" ]; then root="$(cygpath -u "$RUNNER_TEMP")"; fi
+        out="$root/ign-out"
+        art="$root/ign-artifacts"
+        rm -rf "$art"
+        mkdir -p "$art"
+        marker="$out/.rehearse-start"
+        base="project/$IGN_REPO_DIR/.ign/deploy"
+        record=""
+        run_dir=""
+        if [ -f "$marker" ] && [ -d "$base" ] && [ ! -L "$base" ]; then
+          records=()
+          while IFS= read -r -d '' f; do
+            records+=("$f")
+          done < <(find "$base" -mindepth 3 -maxdepth 3 -type f -path '*/rehearsals/*' -newer "$marker" -print0)
+          if [ "${#records[@]}" -gt 1 ]; then
+            printf '%s\n' "${records[@]}"
+            fail "refusing to upload: the rehearsal left more than one record"
+          fi
+          if [ "${#records[@]}" -eq 1 ]; then record="${records[0]}"; fi
+          dirs=()
+          while IFS= read -r -d '' d; do
+            dirs+=("$d")
+          done < <(find "$base" -mindepth 2 -maxdepth 2 -type d ! -name rehearsals -newer "$marker" -print0)
+          if [ "${#dirs[@]}" -gt 1 ]; then
+            printf '%s\n' "${dirs[@]}"
+            fail "refusing to upload: the rehearsal left more than one run directory"
+          fi
+          if [ "${#dirs[@]}" -eq 1 ]; then run_dir="${dirs[0]}"; fi
+        fi
+        id=""
+        if [ -n "$record" ]; then
+          gw="$(basename "$(dirname "$(dirname "$record")")")"
+          id="$(basename "$record" .json)"
+          [[ "$id" =~ $id_re ]] || fail "refusing to upload: the record's name is not a rehearsal id"
+          mkdir -p "$art/deploy/$gw/rehearsals"
+          cp "$record" "$art/deploy/$gw/rehearsals/$id.json"
+        fi
+        if [ -n "$run_dir" ]; then
+          rid="$(basename "$run_dir")"
+          [[ "$rid" =~ $id_re ]] || fail "refusing to upload: the run directory's name is not a rehearsal id"
+          if [ -n "$id" ] && [ "$rid" != "$id" ]; then
+            fail "refusing to upload: the run directory $rid is not the record's id $id"
+          fi
+          mkdir -p "$art/rehearsal-run"
+          for f in run.json result.json events.ndjson; do
+            if [ -f "$run_dir/$f" ] && [ ! -L "$run_dir/$f" ]; then cp "$run_dir/$f" "$art/rehearsal-run/$f"; fi
+          done
+        fi
+        for f in rehearse.stdout.json rehearse.stderr.json; do
+          if [ -f "$out/$f" ] && [ ! -L "$out/$f" ]; then cp "$out/$f" "$art/$f"; fi
+        done
+        bad="$(find "$art" -mindepth 1 ! -type d ! -type f -print)"
+        while IFS= read -r -d '' f; do
+          rel="${f#"$art"/}"
+          case "$rel" in
+            rehearse.stdout.json|rehearse.stderr.json|rehearsal-run/run.json|rehearsal-run/result.json|rehearsal-run/events.ndjson) ;;
+            *)
+              if ! [[ "$rel" =~ $rec_re ]]; then bad="$bad"$'\n'"$rel"; fi
+              ;;
+          esac
+        done < <(find "$art" -mindepth 1 -type f -print0)
+        if [ -n "$bad" ]; then
+          echo "::error::refusing to upload: unexpected entries in the artifact staging directory"
+          echo "$bad"
+          exit 1
+        fi
+        find "$art" -type f
+        # <<< body:stage
+
+    - name: Upload rehearsal record
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ steps.artifact.outputs.name }}
+        path: ${{ runner.temp }}/ign-artifacts
+        if-no-files-found: warn
+
+    - name: Report rehearsal
+      id: report
+      if: always()
+      uses: actions/github-script@v9
+      env:
+        IGN_ENV: ${{ inputs.env }}
+        IGN_REHEARSAL_ENV: ${{ inputs.rehearsal-env }}
+        IGN_RELEASE: ${{ inputs.release }}
+        IGN_EXIT: ${{ steps.run.outputs.exit_code }}
+        IGN_ARTIFACT: ${{ steps.artifact.outputs.name }}
+      with:
+        script: |
+          // >>> body:rehearse-report
+          const fs = require('fs');
+          const path = require('path');
+          const env = process.env;
+          const outDir = path.join(env.RUNNER_TEMP || '', 'ign-out');
+          const artDir = path.join(env.RUNNER_TEMP || '', 'ign-artifacts');
+          const readOut = (name) => {
+            try { return fs.readFileSync(path.join(outDir, name), 'utf8'); } catch (e) { return ''; }
+          };
+          const str = (v) => (v === undefined || v === null ? '' : String(v));
+          const code = (v) => '`' + str(v).replace(/`/g, "'") + '`';
+          const fence = (text) => ['```text', str(text).replace(/```/g, "'''"), '```'].join('\n');
+          const parseEnvelope = (text) => {
+            const t = str(text).trim();
+            if (!t) return null;
+            try { return JSON.parse(t); } catch (e) { /* fall through */ }
+            const lines = t.split('\n');
+            const i = lines.findIndex((l) => l.startsWith('{'));
+            if (i < 0) return null;
+            try { return JSON.parse(lines.slice(i).join('\n')); } catch (e) { return null; }
+          };
+          const list = (v) => (Array.isArray(v) ? v : []);
+          // RunId::generate_at in crates/ignition-core/src/deploy/apply/run_store.rs mints
+          // every rehearsal id: six lowercase hex characters after the timestamp. The apply
+          // action takes the same shape.
+          const idRe = /^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$/;
+          const hashRe = /^[0-9a-f]{64}$/;
+
+          const envName = str(env.IGN_ENV);
+          const rehearsalEnv = str(env.IGN_REHEARSAL_ENV);
+          const release = str(env.IGN_RELEASE);
+          const exitRaw = str(env.IGN_EXIT).trim();
+          const so = parseEnvelope(readOut('rehearse.stdout.json'));
+          const se = parseEnvelope(readOut('rehearse.stderr.json'));
+          // A rehearsal that ran to a defined end is a success envelope, green or red; the
+          // verdict is data.ok.
+          const d = so && so.ok === true && so.data && typeof so.data === 'object' ? so.data : null;
+          const r = d !== null && d.rehearsal && typeof d.rehearsal === 'object' ? d.rehearsal : null;
+          const err = se && se.error && typeof se.error === 'object' ? se.error : null;
+          const id = r !== null && idRe.test(str(r.id)) ? str(r.id) : '';
+          const verdict = r !== null && (r.verdict === 'green' || r.verdict === 'red') ? r.verdict : '';
+          const tagsSha = r !== null && hashRe.test(str(r.tags_sha256)) ? str(r.tags_sha256) : '';
+          const failedAt = r !== null && /^[a-z_]{1,32}$/.test(str(r.failed_at)) ? str(r.failed_at) : '';
+          // The apply action looks for deploy/<gateway>/rehearsals/<id>.json in the artifact.
+          const recordStaged = (() => {
+            if (id === '') return false;
+            const deployDir = path.join(artDir, 'deploy');
+            try {
+              for (const gw of fs.readdirSync(deployDir)) {
+                const f = path.join(deployDir, gw, 'rehearsals', id + '.json');
+                if (fs.existsSync(f) && fs.lstatSync(f).isFile()) return true;
+              }
+            } catch (e) { /* no deploy directory */ }
+            return false;
+          })();
+          const green = exitRaw === '0' && d !== null && d.ok === true && verdict === 'green' && id !== '' && tagsSha !== '';
+          const ok = green && recordStaged;
+          const red = exitRaw === '6' && d !== null && d.ok === false && d.slug === 'deploy_rehearsal_red' && verdict === 'red' && id !== '';
+          const prefix = 'ign deploy projects --rehearse: ' + envName + ' on ' + rehearsalEnv + ' ' + release;
+          const runUrl = context.serverUrl + '/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.runId;
+
+          let headline;
+          const details = [];
+          if (ok) {
+            headline = 'rehearsal green: ' + prefix;
+          } else if (red) {
+            headline = 'rehearsal red at ' + (failedAt !== '' ? failedAt : 'an unknown step');
+          } else if (green) {
+            headline = prefix + ' is green but its record is not in the artifact at deploy/<gateway>/rehearsals/' + id + '.json; the apply cannot use it';
+          } else if (exitRaw === '' || !/^[0-9]+$/.test(exitRaw)) {
+            headline = prefix + ' did not finish (the run step was cancelled or failed before ign returned); the production gateway was not written';
+          } else if (err) {
+            headline = prefix + ' failed (exit ' + exitRaw + ', ' + str(err.code) + '); the production gateway was not written';
+            if (err.message) details.push(str(err.message));
+            if (err.hint) details.push('hint: ' + str(err.hint));
+          } else {
+            headline = prefix + ' failed (exit ' + exitRaw + ') with no usable rehearsal result; the production gateway was not written';
+            details.push(str(readOut('rehearse.stderr.json')).trim().split('\n').slice(-40).join('\n') || '(stderr was empty)');
+          }
+
+          const lines = ['## ' + headline, ''];
+          if (r !== null && id !== '') {
+            const facts = [
+              ['env', envName],
+              ['gateway', d.gateway],
+              ['project', d.project],
+              ['release', d.release],
+              ['rehearsal env', r.env],
+              ['rehearsal gateway', r.gateway],
+              ['rehearsal id', id],
+              ['verdict', r.verdict],
+              ['failed at', failedAt],
+              ['tags_sha256', r.tags_sha256],
+              ['live_tags_sha256', r.live_tags_sha256],
+              ['plan_sha256', r.plan_sha256],
+              ['settings_sha256', r.settings_sha256],
+              ['ign version', r.ign_version],
+              ['seconds', r.elapsed_s],
+              ['artifact', env.IGN_ARTIFACT],
+            ];
+            lines.push('| fact | value |', '| --- | --- |');
+            for (const [k, v] of facts) {
+              lines.push('| ' + k + ' | ' + (str(v) === '' ? '' : code(v)) + ' |');
+            }
+            lines.push('');
+            if (red) {
+              const seed = r.seed && typeof r.seed === 'object' ? r.seed : {};
+              const forward = r.forward && typeof r.forward === 'object' ? r.forward : {};
+              const rollback = r.rollback && typeof r.rollback === 'object' ? r.rollback : {};
+              const why = [];
+              if (list(seed.mismatches).length > 0) {
+                why.push('seed: nodes the rehearsal gateway does not hold as the environment does (' + str(seed.mismatches_count) + ' in all):');
+                for (const m of list(seed.mismatches).slice(0, 50)) why.push('  ' + str(m));
+              }
+              if (forward.detail) why.push('forward: ' + str(forward.detail));
+              if (rollback.detail) why.push('rollback: ' + str(rollback.detail));
+              if (why.length > 0) lines.push(fence(why.join('\n')), '');
+              lines.push('The record is written and red, so an apply that names it is refused ' + code('rehearsal_stale') + '. Nothing was written to the production gateway.', '');
+            } else if (ok) {
+              lines.push('Pass ' + code(id) + ' as ' + code('rehearsal-id') + ' and this artifact\'s directory as ' + code('rehearsal-artifact') + ' to the apply action.', '');
+            }
+            const warnings = list(d.warnings);
+            if (warnings.length > 0) {
+              lines.push('Warnings:', '');
+              for (const w of warnings) lines.push('- ' + str(w).replace(/\r?\n/g, ' '));
+              lines.push('');
+            }
+          } else if (details.length > 0) {
+            lines.push(fence(details.join('\n')), '');
+          }
+          lines.push('[run](' + runUrl + ')');
+          await core.summary.addRaw(lines.join('\n')).write();
+
+          core.setOutput('rehearsal_id', (ok || red) ? id : '');
+          core.setOutput('verdict', (ok || red) ? verdict : '');
+          core.setOutput('failed_at', red ? failedAt : '');
+          core.setOutput('tags_sha256', (ok || red) ? tagsSha : '');
+          if (!ok) core.setFailed(headline);
+          // <<< body:rehearse-report

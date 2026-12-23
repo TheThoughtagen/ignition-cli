@@ -4519,17 +4519,17 @@ fn repo_file(rel: &str) -> String {
         .replace("\r\n", "\n")
 }
 
-/// The two composite actions, as `(path, text)`.
-fn deploy_actions() -> [(&'static str, String); 2] {
+const CHECK_ACTION: &str = ".github/actions/deploy-projects-check/action.yml";
+const APPLY_ACTION: &str = ".github/actions/deploy-projects-apply/action.yml";
+const REHEARSE_ACTION: &str = ".github/actions/deploy-projects-rehearse/action.yml";
+
+/// The three composite actions that run `ign deploy projects` over a project
+/// checkout, as `(path, text)`.
+fn deploy_actions() -> [(&'static str, String); 3] {
     [
-        (
-            ".github/actions/deploy-projects-check/action.yml",
-            repo_file(".github/actions/deploy-projects-check/action.yml"),
-        ),
-        (
-            ".github/actions/deploy-projects-apply/action.yml",
-            repo_file(".github/actions/deploy-projects-apply/action.yml"),
-        ),
+        (CHECK_ACTION, repo_file(CHECK_ACTION)),
+        (APPLY_ACTION, repo_file(APPLY_ACTION)),
+        (REHEARSE_ACTION, repo_file(REHEARSE_ACTION)),
     ]
 }
 
@@ -4587,8 +4587,9 @@ fn step_named<'a>(steps: &'a [String], name: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no step named {name:?}"))
 }
 
-/// Both actions check the project out with its full history, keep the
-/// checkout credential-free and declare the optional `git-token` input.
+/// Every action that runs ign over a project (check, apply, rehearse) checks
+/// the project out with its full history, keeps the checkout
+/// credential-free and declares the optional `git-token` input.
 #[test]
 fn actions_fetch_full_history() {
     for (path, text) in deploy_actions() {
@@ -4622,8 +4623,8 @@ fn actions_fetch_full_history() {
     }
 }
 
-/// The token never appears in `run:` text, in either action or in the
-/// reusable workflow: it is handed over as step environment only (a
+/// The token never appears in `run:` text, in any of the three actions or in
+/// the reusable workflow: it is handed over as step environment only (a
 /// `${{ }}` expression in a script is script injection and a log leak).
 #[test]
 fn actions_token_not_in_run_text() {
@@ -4721,6 +4722,779 @@ fn actions_token_scope_not_hardcoded() {
         2,
         "both jobs pass it"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The rehearse action: `deploy-projects-rehearse`.
+// ---------------------------------------------------------------------------
+
+/// The input names an action declares, in file order: the two-space keys
+/// between `inputs:` and `outputs:`.
+fn action_input_names(text: &str) -> Vec<String> {
+    let inputs = text
+        .split("\ninputs:\n")
+        .nth(1)
+        .and_then(|t| t.split("\noutputs:").next())
+        .expect("the action declares inputs");
+    inputs
+        .lines()
+        .filter(|l| l.starts_with("  ") && !l.starts_with("   ") && l.trim_end().ends_with(':'))
+        .map(|l| l.trim().trim_end_matches(':').to_string())
+        .collect()
+}
+
+/// The output names an action declares, in file order.
+fn action_output_names(text: &str) -> Vec<String> {
+    let outputs = text
+        .split("\noutputs:\n")
+        .nth(1)
+        .and_then(|t| t.split("\nruns:").next())
+        .expect("the action declares outputs");
+    outputs
+        .lines()
+        .filter(|l| l.starts_with("  ") && !l.starts_with("   ") && l.trim_end().ends_with(':'))
+        .map(|l| l.trim().trim_end_matches(':').to_string())
+        .collect()
+}
+
+/// The `value:` of one declared output.
+fn action_output_value(text: &str, name: &str) -> String {
+    let outputs = text
+        .split("\noutputs:\n")
+        .nth(1)
+        .and_then(|t| t.split("\nruns:").next())
+        .expect("the action declares outputs");
+    let outputs = format!("\n{outputs}");
+    let at = outputs
+        .find(&format!("\n  {name}:\n"))
+        .unwrap_or_else(|| panic!("action.yml declares no {name} output"));
+    outputs[at..]
+        .lines()
+        .skip(2)
+        .take_while(|l| l.starts_with("    "))
+        .find_map(|l| l.trim().strip_prefix("value: ").map(str::to_string))
+        .unwrap_or_else(|| panic!("the {name} output has no value"))
+}
+
+/// The `required:` and `default:` lines of one input: its contract, without
+/// the prose of its description.
+fn input_contract(text: &str, name: &str) -> Vec<String> {
+    action_input_block(text, name)
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("required:") || l.starts_with("default:"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A `shared:` block of an action, marker lines included: the text the
+/// actions and workflows keep byte for byte the same.
+fn shared_block(text: &str, name: &str) -> String {
+    let open = format!("# >>> shared:{name}");
+    let close = format!("# <<< shared:{name}");
+    let start = text
+        .find(&open)
+        .unwrap_or_else(|| panic!("no {open} marker"));
+    let len = text[start..]
+        .find(&close)
+        .unwrap_or_else(|| panic!("no {close} marker"))
+        + close.len();
+    text[start..start + len].to_string()
+}
+
+/// A run block without its comment lines: the code only.
+fn code_of(run: &str) -> String {
+    run.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The rehearse action takes the check action's inputs with the same names,
+/// requirements and defaults, plus its own; it outputs the rehearsal's id,
+/// verdict, failed step and tag hash, and the artifact's name. Nothing else
+/// is declared.
+#[test]
+fn rehearse_action_declares_its_inputs_and_outputs() {
+    let text = repo_file(REHEARSE_ACTION);
+    let check = repo_file(CHECK_ACTION);
+
+    // Copied from the check action: `git-token` too, which every action that
+    // runs ign over a project checkout takes (the actions_* tests above).
+    let copied = [
+        "env",
+        "ign-version",
+        "release",
+        "master-profile",
+        "master-url",
+        "check-token",
+        "check-ssh-key",
+        "ssh-key-env",
+        "targets-token",
+        "targets-repository",
+        "targets-ref",
+        "targets-dir",
+        "repo-dir",
+        "ssl-verify",
+        "verify-attestation",
+        "git-token",
+    ];
+    for name in copied {
+        let want = input_contract(&check, name);
+        assert!(!want.is_empty(), "the check action's {name} has a contract");
+        assert_eq!(input_contract(&text, name), want, "{name}");
+    }
+    // New: required, or optional with the default the brief names.
+    for name in [
+        "rehearsal-env",
+        "rehearsal-profile",
+        "rehearsal-url",
+        "rehearsal-token",
+    ] {
+        let contract = input_contract(&text, name);
+        assert_eq!(contract, ["required: true"], "{name}");
+    }
+    for (name, default) in [
+        ("rehearsal-ssl-verify", "default: 'true'"),
+        ("allow-first-change", "default: ''"),
+        ("artifact-suffix", "default: ''"),
+    ] {
+        assert_eq!(
+            input_contract(&text, name),
+            ["required: false", default],
+            "{name}"
+        );
+    }
+    let mut want: Vec<String> = copied.iter().map(|s| s.to_string()).collect();
+    want.extend(
+        [
+            "rehearsal-env",
+            "rehearsal-profile",
+            "rehearsal-url",
+            "rehearsal-token",
+            "rehearsal-ssl-verify",
+            "allow-first-change",
+            "artifact-suffix",
+        ]
+        .map(String::from),
+    );
+    let mut got = action_input_names(&text);
+    got.sort();
+    want.sort();
+    assert_eq!(got, want, "the declared inputs");
+
+    let outputs = action_output_names(&text);
+    assert_eq!(
+        outputs,
+        [
+            "rehearsal_id",
+            "verdict",
+            "failed_at",
+            "tags_sha256",
+            "artifact_name"
+        ]
+    );
+    for name in ["rehearsal_id", "verdict", "failed_at", "tags_sha256"] {
+        assert_eq!(
+            action_output_value(&text, name),
+            format!("${{{{ steps.report.outputs.{name} }}}}"),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        action_output_value(&text, "artifact_name"),
+        "${{ steps.artifact.outputs.name }}"
+    );
+}
+
+/// The ign step runs the rehearsal and nothing else: the command line is
+/// exactly `--rehearse <env> [--allow-first-change <reason>] --yes --json`
+/// over the same `--env`, `--release`, `--repo` and `--targets` as the check,
+/// with no hash (a rehearsal is not an apply), no `--check` and none of the
+/// flags the actions never pass. The step ends in an output, not a failure,
+/// so the stage, upload and report steps run on every exit.
+#[test]
+fn rehearse_action_runs_ign_rehearse() {
+    let text = repo_file(REHEARSE_ACTION);
+    let check = repo_file(CHECK_ACTION);
+    let steps = steps_of(&text);
+    let step = step_named(&steps, "Run ign deploy projects --rehearse");
+    assert!(step.contains("id: run"), "{step}");
+    // The inputs reach the shell as step environment, never inside run:.
+    for line in [
+        "IGN_ENV: ${{ inputs.env }}",
+        "IGN_RELEASE: ${{ inputs.release }}",
+        "IGN_REPO_DIR: ${{ inputs.repo-dir }}",
+        "IGN_SSH_KEY_ENV: ${{ inputs.ssh-key-env }}",
+        "IGN_MASTER_PROFILE: ${{ inputs.master-profile }}",
+        "IGN_REHEARSAL_ENV: ${{ inputs.rehearsal-env }}",
+        "IGN_REHEARSAL_PROFILE: ${{ inputs.rehearsal-profile }}",
+        "IGN_ALLOW_FIRST_CHANGE: ${{ inputs.allow-first-change }}",
+    ] {
+        assert!(step.contains(line), "the ign step lacks {line}");
+    }
+    let run = run_block(step).expect("the ign step runs a script");
+    assert!(!run.contains("${{"), "an expression inside run:");
+    let code = code_of(&run);
+
+    // The one command line, flattened.
+    assert_eq!(code.matches("\"$IGN_BIN\" deploy projects").count(), 1);
+    let ign_at = code
+        .find("\"$IGN_BIN\" deploy projects")
+        .expect("the ign command line");
+    let redirect = "> \"$out/rehearse.stdout.json\" 2> \"$out/rehearse.stderr.json\"";
+    let command_len = code[ign_at..]
+        .find(redirect)
+        .expect("the envelopes are written to the artifact's two root files");
+    let flat = code[ign_at..ign_at + command_len]
+        .replace("\\\n", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        flat,
+        "\"$IGN_BIN\" deploy projects --env \"$IGN_ENV\" --release \"$IGN_RELEASE\" \
+         --repo \"$repo\" --targets \"$IGN_TARGETS_DIR\" --rehearse \"$IGN_REHEARSAL_ENV\" \
+         ${first_change_args[@]+\"${first_change_args[@]}\"} --yes --json"
+    );
+    for never in [
+        "--artifact-sha256",
+        "--tags-sha256",
+        "--check",
+        "--rehearsal ",
+        "--allow-destructive",
+        "--allow-manual-undo",
+        "--allow-release-drift",
+    ] {
+        assert!(!code.contains(never), "the ign step passes {never}");
+    }
+
+    // The reason is built in one branch, before the command, from the input.
+    assert_eq!(code.matches("--allow-first-change").count(), 1);
+    let init = code
+        .find("first_change_args=()")
+        .expect("the reason list starts empty");
+    let branch = code
+        .find("if [ -n \"${IGN_ALLOW_FIRST_CHANGE:-}\" ]; then")
+        .expect("the reason is added when it is given");
+    assert!(
+        code.contains("first_change_args=(--allow-first-change \"$IGN_ALLOW_FIRST_CHANGE\")"),
+        "{code}"
+    );
+    assert!(init < branch && branch < ign_at, "the list is built first");
+    assert!(
+        code.contains("case \"${IGN_ALLOW_FIRST_CHANGE:-}\" in")
+            && code.contains("-*) fail \"allow-first-change"),
+        "a reason that starts with '-' is refused before ign sees it"
+    );
+
+    // The marker the stage step reads is touched right before ign runs, and
+    // the step ends in its exit code as an output.
+    let marker = code
+        .find("touch \"$out/.rehearse-start\"")
+        .expect("the start marker");
+    assert!(marker < ign_at, "the marker comes before ign");
+    assert!(
+        code.contains("echo \"exit_code=$rc\" >> \"$GITHUB_OUTPUT\"")
+            && code.trim_end().ends_with("exit 0"),
+        "{code}"
+    );
+
+    // Tokens: each input is read once, in the environment of this step, and
+    // becomes IGNITION_TOKEN_<UPPER(profile)> for ign alone.
+    for input in ["inputs.check-token", "inputs.rehearsal-token"] {
+        assert_eq!(text.matches(input).count(), 1, "{input} is used once");
+    }
+    assert!(
+        step.contains("IGN_MASTER_TOKEN: ${{ inputs.check-token }}")
+            && step.contains("IGN_REHEARSAL_TOKEN: ${{ inputs.rehearsal-token }}"),
+        "{step}"
+    );
+    assert!(
+        code.contains("var=\"IGNITION_TOKEN_$(upper \"$profile\")\"")
+            && code.contains("export \"$var=$token\""),
+        "{code}"
+    );
+    assert!(
+        code.contains("setup_token \"${IGN_MASTER_PROFILE:-}\" \"${IGN_MASTER_TOKEN:-}\"")
+            && code.contains(
+                "setup_token \"${IGN_REHEARSAL_PROFILE:-}\" \"${IGN_REHEARSAL_TOKEN:-}\""
+            ),
+        "{code}"
+    );
+    assert!(
+        code.contains("unset IGN_MASTER_TOKEN IGN_REHEARSAL_TOKEN IGN_SSH_KEY"),
+        "{code}"
+    );
+    // Neither profile may map to the other's token variable.
+    assert!(
+        code.contains(
+            "[ \"$(upper \"$IGN_MASTER_PROFILE\")\" = \"$(upper \"$IGN_REHEARSAL_PROFILE\")\" ]"
+        ),
+        "{code}"
+    );
+
+    // The check action's unset list, line for line: no IGNITION_TOKEN*,
+    // IGNITION_USER, IGNITION_PASSWORD, IGNITION_PROFILE, IGNITION_YES,
+    // IGNITION_JSON or tagDelete caller variable comes from the runner.
+    let from = check
+        .find("        for v in IGNITION_TOKEN IGNITION_USER")
+        .expect("the check action's unset list");
+    let tail = "done < <(compgen -v IGNITION_TAG_DELETE_ || true)";
+    let len = check[from..].find(tail).expect("its last loop") + tail.len();
+    let unset_list = &check[from..from + len];
+    assert!(
+        text.contains(unset_list),
+        "the rehearse action keeps the check action's unset list:\n{unset_list}"
+    );
+}
+
+/// The first step refuses a bad environment name before any checkout or
+/// download, and it sees no secret: the rehearsal environment must be named
+/// like `env` and must be another one, since a rehearsal never runs on the
+/// environment it rehearses.
+#[test]
+fn rehearse_action_refuses_bad_inputs_first() {
+    let text = repo_file(REHEARSE_ACTION);
+    let steps = steps_of(&text);
+    let first = steps.first().expect("the action has steps");
+    assert!(
+        first.contains("name: Check the rehearsal inputs"),
+        "the first step: {first}"
+    );
+    for line in [
+        "IGN_ENV: ${{ inputs.env }}",
+        "IGN_REHEARSAL_ENV: ${{ inputs.rehearsal-env }}",
+    ] {
+        assert!(first.contains(line), "the first step lacks {line}");
+    }
+    assert!(
+        !first.to_ascii_lowercase().contains("token") && !first.contains("secrets."),
+        "the first step sees no secret: {first}"
+    );
+    let run = run_block(first).expect("the first step runs a script");
+    assert!(!run.contains("${{"), "an expression inside run:");
+    for needle in [
+        "[[ \"$IGN_ENV\" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]",
+        "[[ \"$IGN_REHEARSAL_ENV\" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]",
+        "[ \"$IGN_REHEARSAL_ENV\" != \"$IGN_ENV\" ]",
+        "rehearsal-env must differ from env",
+    ] {
+        assert!(
+            run.contains(needle),
+            "the first step lacks {needle:?}: {run}"
+        );
+    }
+}
+
+/// Both profiles go into one generated `config.toml`, each with its own
+/// `ssl_verify`; the file holds a url and the flag and no token; the token
+/// steps never run here. The targets and install blocks are the check
+/// action's, byte for byte.
+#[test]
+fn rehearse_action_writes_both_profiles_without_tokens() {
+    let text = repo_file(REHEARSE_ACTION);
+    let check = repo_file(CHECK_ACTION);
+    for name in ["targets-args", "install-ign"] {
+        assert_eq!(
+            shared_block(&text, name),
+            shared_block(&check, name),
+            "{name} is the check action's block, verbatim"
+        );
+    }
+    let steps = steps_of(&text);
+    let targets = step_named(&steps, "Check targets inputs");
+    assert!(
+        targets.contains("IGN_TARGETS_REF: ${{ inputs.targets-ref }}")
+            && targets.contains("IGN_TARGETS_TOKEN: ${{ inputs.targets-token }}"),
+        "{targets}"
+    );
+
+    let step = step_named(&steps, "Write ign config");
+    for line in [
+        "IGN_MASTER_PROFILE: ${{ inputs.master-profile }}",
+        "IGN_MASTER_URL: ${{ inputs.master-url }}",
+        "IGN_MASTER_SSL_VERIFY: ${{ inputs.ssl-verify }}",
+        "IGN_REHEARSAL_PROFILE: ${{ inputs.rehearsal-profile }}",
+        "IGN_REHEARSAL_URL: ${{ inputs.rehearsal-url }}",
+        "IGN_REHEARSAL_SSL_VERIFY: ${{ inputs.rehearsal-ssl-verify }}",
+    ] {
+        assert!(step.contains(line), "the config step lacks {line}");
+    }
+    assert!(
+        !step.to_ascii_lowercase().contains("token"),
+        "the config step must not see a token: {step}"
+    );
+    let run = run_block(step).expect("the config step runs a script");
+    assert!(!run.contains("${{"), "an expression inside run:");
+    assert!(run.contains("for pair in MASTER REHEARSAL; do"), "{run}");
+    assert!(
+        run.contains("printf '[profiles.\"%s\"]\\nurl = \"%s\"\\nssl_verify = %s\\n\\n'"),
+        "the file holds a profile name, its url and the flag: {run}"
+    );
+    for refusal in [
+        "ssl-verify must be exactly true or false",
+        "rehearsal-ssl-verify must be exactly true or false",
+        "rehearsal-profile must differ from master-profile",
+    ] {
+        assert!(run.contains(refusal), "the config step lacks {refusal:?}");
+    }
+    assert!(
+        run.contains("echo \"IGNITION_CLI_CONFIG=$cfg_native\" >> \"$GITHUB_ENV\""),
+        "{run}"
+    );
+}
+
+/// What the rehearse artifact holds, nothing else: the record at
+/// `deploy/<gateway>/rehearsals/<id>.json`, the rehearsal run's `run.json`,
+/// `result.json` and `events.ndjson` under `rehearsal-run/`, and the two
+/// envelopes at the root. The stage step copies those files by name, never a
+/// tree, then refuses to upload when anything else is in the directory.
+#[test]
+fn rehearse_action_uploads_only_the_record_and_run_files() {
+    let text = repo_file(REHEARSE_ACTION);
+    let steps = steps_of(&text);
+
+    let stage = step_named(&steps, "Stage rehearsal record");
+    assert!(stage.contains("if: always()"), "{stage}");
+    assert!(
+        stage.contains("IGN_REPO_DIR: ${{ inputs.repo-dir }}"),
+        "{stage}"
+    );
+    let run = run_block(stage).expect("the stage step runs a script");
+    assert!(!run.contains("${{"), "an expression inside run:");
+    let code = code_of(&run);
+    // Files by name; no tree copy of `.ign/deploy`, which also holds the
+    // run directory's pre-images.
+    for tree_copy in ["cp -R", "cp -r", "cp -a", "rsync", "tar ", "zip "] {
+        assert!(
+            !code.contains(tree_copy),
+            "the stage step uses {tree_copy:?}"
+        );
+    }
+    assert!(
+        code.contains("for f in run.json result.json events.ndjson; do"),
+        "{code}"
+    );
+    assert!(
+        code.contains("cp \"$run_dir/$f\" \"$art/rehearsal-run/$f\""),
+        "{code}"
+    );
+    assert!(
+        code.contains("cp \"$record\" \"$art/deploy/$gw/rehearsals/$id.json\""),
+        "{code}"
+    );
+    assert!(
+        code.contains("for f in rehearse.stdout.json rehearse.stderr.json; do")
+            && code.contains("cp \"$out/$f\" \"$art/$f\""),
+        "{code}"
+    );
+    // Nothing from the run directory goes below deploy/ (the apply action
+    // copies deploy/ into .ign/deploy of its checkout).
+    for line in code.lines().filter(|l| l.contains("$art/deploy")) {
+        assert!(line.contains("$art/deploy/$gw/rehearsals"), "{line}");
+    }
+    // Only this run's files: newer than the marker, at most one of each.
+    assert_eq!(
+        code.matches("-newer \"$marker\"").count(),
+        2,
+        "both finds, the record's and the run directory's, take only what is newer: {code}"
+    );
+    for refusal in [
+        "more than one record",
+        "more than one run directory",
+        "is not the record's id",
+    ] {
+        assert!(code.contains(refusal), "the stage step lacks {refusal:?}");
+    }
+    // The allowlist: five fixed names and the record's one pattern; anything
+    // else, and every symlink or special file, fails the step.
+    assert!(
+        code.contains(
+            "rehearse.stdout.json|rehearse.stderr.json|rehearsal-run/run.json|\
+             rehearsal-run/result.json|rehearsal-run/events.ndjson) ;;"
+        ),
+        "{code}"
+    );
+    assert!(
+        code.contains(
+            "rec_re='^deploy/[^/[:cntrl:]]+/rehearsals/[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}\\.json$'"
+        ),
+        "{code}"
+    );
+    assert!(
+        code.contains("! -type d ! -type f -print"),
+        "a symlink or special file is found: {code}"
+    );
+    let refuse = code
+        .find("refusing to upload: unexpected entries in the artifact staging directory")
+        .expect("the refusal");
+    assert!(
+        code[refuse..].contains("exit 1"),
+        "the refusal fails the step"
+    );
+    // The upload: always, from the staging directory, under the named artifact,
+    // before the report step can fail the job.
+    let upload = step_named(&steps, "Upload rehearsal record");
+    for line in [
+        "if: always()",
+        "uses: actions/upload-artifact@v7",
+        "name: ${{ steps.artifact.outputs.name }}",
+        "path: ${{ runner.temp }}/ign-artifacts",
+    ] {
+        assert!(upload.contains(line), "the upload lacks {line}: {upload}");
+    }
+    let position = |name: &str| {
+        steps
+            .iter()
+            .position(|s| s.contains(&format!("name: {name}")))
+            .unwrap_or_else(|| panic!("no step {name}"))
+    };
+    assert!(
+        position("Run ign deploy projects --rehearse") < position("Stage rehearsal record")
+            && position("Stage rehearsal record") < position("Upload rehearsal record")
+            && position("Upload rehearsal record") < position("Report rehearsal"),
+        "run, stage, upload, report: in that order"
+    );
+
+    // The name: ign-rehearsal-<env>[-<suffix>]-<run id>-<attempt>.
+    let name = step_named(&steps, "Name the rehearsal artifact");
+    assert!(name.contains("id: artifact"), "{name}");
+    for line in [
+        "IGN_ENV: ${{ inputs.env }}",
+        "IGN_ARTIFACT_SUFFIX: ${{ inputs.artifact-suffix }}",
+        "IGN_RUN_ID: ${{ github.run_id }}",
+        "IGN_RUN_ATTEMPT: ${{ github.run_attempt }}",
+    ] {
+        assert!(name.contains(line), "the name step lacks {line}");
+    }
+    let run = code_of(&run_block(name).expect("the name step runs a script"));
+    assert!(run.contains("name=\"ign-rehearsal-$IGN_ENV\""), "{run}");
+    assert!(
+        run.contains("name=\"$name-$IGN_ARTIFACT_SUFFIX\"")
+            && run
+                .contains("echo \"name=$name-$IGN_RUN_ID-$IGN_RUN_ATTEMPT\" >> \"$GITHUB_OUTPUT\""),
+        "{run}"
+    );
+    assert!(
+        run.contains("^([A-Za-z0-9][A-Za-z0-9._-]{0,39})?$"),
+        "the suffix is bounded: {run}"
+    );
+}
+
+/// A red rehearsal (`data.ok: false`, `deploy_rehearsal_red`, exit 6) fails
+/// the job with `rehearsal red at <failed_at>`, after the artifact is
+/// uploaded; a green one needs exit 0, `data.ok` true and the verdict `green`.
+/// The id is checked against the shape ign mints before it is an output, and
+/// a green verdict without the record in the artifact is a failure.
+#[test]
+fn rehearse_action_fails_red_with_the_step() {
+    let text = repo_file(REHEARSE_ACTION);
+    let steps = steps_of(&text);
+    let report = step_named(&steps, "Report rehearsal");
+    assert!(report.contains("id: report"), "{report}");
+    assert!(report.contains("if: always()"), "{report}");
+    assert!(
+        report.contains("uses: actions/github-script@v9"),
+        "{report}"
+    );
+    for line in [
+        "IGN_ENV: ${{ inputs.env }}",
+        "IGN_REHEARSAL_ENV: ${{ inputs.rehearsal-env }}",
+        "IGN_RELEASE: ${{ inputs.release }}",
+        "IGN_EXIT: ${{ steps.run.outputs.exit_code }}",
+    ] {
+        assert!(report.contains(line), "the report lacks {line}");
+    }
+    // The last step: nothing runs after the one that fails the job.
+    assert!(
+        steps
+            .last()
+            .is_some_and(|s| s.contains("name: Report rehearsal")),
+        "the report is the last step"
+    );
+
+    let script = report
+        .split("script: |\n")
+        .nth(1)
+        .expect("the report holds a script");
+    assert!(!script.contains("${{"), "an expression inside the script");
+
+    // The headline, as the brief words it, and the failure.
+    assert!(
+        script.contains("'rehearsal red at ' + (failedAt !== '' ? failedAt : 'an unknown step')"),
+        "the red headline: {script}"
+    );
+    assert!(script.contains("core.setFailed(headline)"), "{script}");
+    // Red: the success envelope's data says so, and the exit is 6.
+    for needle in [
+        "exitRaw === '6'",
+        "d.ok === false",
+        "d.slug === 'deploy_rehearsal_red'",
+        "verdict === 'red'",
+    ] {
+        assert!(script.contains(needle), "red is not decided by {needle}");
+    }
+    // Green: exit 0, data.ok true, verdict green, and a record to apply.
+    for needle in [
+        "exitRaw === '0'",
+        "d.ok === true",
+        "verdict === 'green'",
+        "recordStaged",
+    ] {
+        assert!(script.contains(needle), "green is not decided by {needle}");
+    }
+    // The id: the generator's shape (six lowercase hex), checked before it
+    // is set as an output, and the same shape the apply action takes.
+    let re = "^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$";
+    assert!(script.contains(&format!("/{re}/")), "{script}");
+    assert!(
+        script.contains("RunId::generate_at")
+            && script.contains("crates/ignition-core/src/deploy/apply/run_store.rs"),
+        "the id shape cites the generator"
+    );
+    let checked = script.find("idRe.test(").expect("the id is tested");
+    let output = script
+        .find("core.setOutput('rehearsal_id'")
+        .expect("the id is an output");
+    assert!(checked < output, "the id is tested before it is an output");
+    for name in ["rehearsal_id", "verdict", "failed_at", "tags_sha256"] {
+        assert!(
+            script.contains(&format!("core.setOutput('{name}'")),
+            "{name} is not set"
+        );
+    }
+    // The red verdict still sets its outputs: a later job reads them.
+    assert!(
+        script.contains("(ok || red) ? id : ''"),
+        "red keeps its id: {script}"
+    );
+    // The record is where the apply action looks for it.
+    assert!(
+        script.contains("path.join(artDir, 'deploy')")
+            && script.contains("'rehearsals'")
+            && script.contains("id + '.json'"),
+        "{script}"
+    );
+    // ign's own words reach the summary as text, never a shell.
+    assert!(script.contains("fence("), "{script}");
+}
+
+/// The hand-over to the apply action: the record's path in the rehearse
+/// artifact is `deploy/<gateway>/rehearsals/<id>.json`, which is ign's
+/// `.ign/deploy/<gateway>/rehearsals/<id>.json` without the `.ign/`, and is
+/// the path the apply action looks up and copies; the run directory goes
+/// elsewhere, so the apply copy never brings it into `.ign/deploy`; and both
+/// actions take the id in the shape ign mints.
+#[test]
+fn rehearse_artifact_is_what_the_apply_action_reads() {
+    let rehearse = repo_file(REHEARSE_ACTION);
+    let apply = repo_file(APPLY_ACTION);
+
+    // ign's layout, from ign.
+    let record_rel = ignition_core::actions::deploy_projects::rehearsal_record_rel("<gw>", "<id>");
+    assert_eq!(
+        record_rel,
+        format!(
+            ".ign/deploy/<gw>/{}/<id>.json",
+            ignition_core::actions::deploy_projects::REHEARSALS_DIR
+        )
+    );
+    let in_artifact = record_rel
+        .strip_prefix(".ign/")
+        .expect("the record lives below .ign/");
+    let top = in_artifact.split('/').next().expect("a first segment");
+    assert_eq!(top, "deploy");
+
+    // The rehearse side writes it there, and writes nothing else below it.
+    let steps = steps_of(&rehearse);
+    let stage = code_of(&run_block(step_named(&steps, "Stage rehearsal record")).expect("stage"));
+    let written = stage
+        .replace("$gw", "<gw>")
+        .replace("$id.json", "<id>.json");
+    assert!(
+        written.contains(&format!("cp \"$record\" \"$art/{in_artifact}\"")),
+        "the rehearse artifact does not hold {in_artifact}: {written}"
+    );
+    assert!(
+        stage.contains("\"$art/rehearsal-run/$f\""),
+        "the run directory's files go to rehearsal-run/"
+    );
+    assert_ne!("rehearsal-run", top, "the run files are outside deploy/");
+
+    // The apply side looks it up there and copies deploy/ only.
+    let apply_steps = steps_of(&apply);
+    let apply_run = code_of(
+        &run_block(step_named(&apply_steps, "Run ign deploy projects")).expect("the apply script"),
+    );
+    let looked_up = apply_run
+        .replace("deploy/*/", "deploy/<gw>/")
+        .replace("\"$IGN_REHEARSAL_ID\".json", "<id>.json");
+    assert!(
+        looked_up.contains(&format!("\"$art_src\"/{in_artifact}")),
+        "the apply action does not look for {in_artifact}: {looked_up}"
+    );
+    assert!(
+        apply_run.contains(&format!(
+            "cp -R -- \"$art_src/{top}/.\" \"$ign_dir/{top}/\""
+        )),
+        "the apply action copies {top}/ and nothing above it: {apply_run}"
+    );
+
+    // One id shape in both, the generator's.
+    let re = "^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$";
+    assert!(apply.contains(re), "the apply action lacks {re}");
+    assert!(rehearse.contains(re), "the rehearse action lacks {re}");
+    for _ in 0..50 {
+        let id = ignition_core::deploy::apply::run_store::RunId::generate();
+        assert!(
+            is_generated_run_id_shape(id.as_str()),
+            "the generator minted {id:?}, which does not have the shape {re}"
+        );
+    }
+}
+
+/// The README documents the rehearse action: every input it declares, its
+/// outputs, the artifact's layout and the hand-over to the apply action.
+#[test]
+fn readme_documents_the_rehearse_action() {
+    let readme = repo_file("README.md");
+    let section = readme
+        .split("Inputs of the `deploy-projects-rehearse` action:")
+        .nth(1)
+        .and_then(|t| {
+            t.split("Inputs of the `deploy-projects.yml` workflow")
+                .next()
+        })
+        .expect("the README's rehearse action section");
+    for name in action_input_names(&repo_file(REHEARSE_ACTION)) {
+        assert!(
+            section.contains(&format!("`{name}`")),
+            "the README's rehearse section lacks the input {name}"
+        );
+    }
+    for name in action_output_names(&repo_file(REHEARSE_ACTION)) {
+        assert!(
+            section.contains(&format!("`{name}`")),
+            "the README's rehearse section lacks the output {name}"
+        );
+    }
+    let flat = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [
+        "ign-rehearsal-<env>[-<suffix>]-<run id>-<attempt>",
+        "deploy/<gateway>/rehearsals/<rehearsal id>.json",
+        "rehearsal-run/",
+        "rehearse.stdout.json",
+        "rehearse.stderr.json",
+        "rehearsal red at <failed_at>",
+        "rehearsal-id",
+        "rehearsal-artifact",
+    ] {
+        assert!(
+            flat.contains(needle),
+            "the README's rehearse section lacks {needle:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

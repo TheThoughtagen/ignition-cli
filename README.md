@@ -7251,6 +7251,118 @@ such as `tag_removal_refused`, `tags_hash_missing`, `destructive_refused`,
 `git_work_refused`, `git_sync_hazard_refused`, `rehearsal_required`,
 `rehearsal_stale`, `hash_mismatch` or `plan_stale`.
 
+**Rehearsing before the apply.** The `deploy-projects-rehearse` action runs
+`ign deploy projects --env <env> --release <release> --rehearse <rehearsal-env>
+--yes --json` ([Rehearsing a run](#rehearsing-a-run)): it reads the production
+environment `env` with GET requests, writes to the rehearsal gateway only, and
+uploads the rehearsal record for the apply action. It takes no
+`artifact-sha256` and does not pass `--check`: a rehearsal is not an apply, and
+it never passes `--allow-destructive` or `--allow-manual-undo`. Run it in a job
+without `environment:`, after the check job, and give it the check's
+`targets_sha` as `targets-ref`, so the rehearsal reads the targets the apply
+will. Its two gateway tokens are `check-token`, the read-only token of `env`'s
+gateway, and `rehearsal-token`, a token for the disposable rehearsal gateway
+that the run wipes and re-seeds, never one of `env`'s. One generated
+`config.toml` holds both profiles, each with a URL and its own TLS flag and no
+token; the tokens reach `ign` only as `IGNITION_TOKEN_<UPPER(profile)>` in the
+environment of the `ign` step.
+
+Inputs of the `deploy-projects-rehearse` action:
+
+| Input | Required | Default | Meaning |
+|-------|----------|---------|---------|
+| `env`, `ign-version`, `release`, `master-profile`, `master-url` | yes | | as for the check action; `env` is the production environment that is rehearsed, and it is only read |
+| `check-token` | yes | | the read-only gateway token of `env`'s gateway, as for the check action |
+| `rehearsal-env` | yes | | the rehearsal target, `targets/<rehearsal-env>.yaml` below `targets-dir` (it declares `rehearsal: true`); it must differ from `env` |
+| `rehearsal-profile`, `rehearsal-url` | yes | | the profile name that target's `nodes.master` names, and its gateway URL; the profile must differ from `master-profile` (the two map to different `IGNITION_TOKEN_` variables) |
+| `rehearsal-token` | yes | | the API token of the rehearsal gateway |
+| `rehearsal-ssl-verify` | no | `true` | verify the rehearsal gateway's TLS certificate (exactly `true` or `false`); `ssl-verify` is for `env`'s gateway |
+| `allow-first-change` | no | empty | a reason, given to `ign` as `--allow-first-change`, to rehearse a project's first tag change when it has no release record. Empty passes nothing; it must not start with `-` |
+| `artifact-suffix` | no | empty | a discriminator for the artifact name, as for the apply action. Set a different one for each rehearsal of the same `env` in one workflow run |
+| `targets-token` | yes | | `IGN_TARGETS_TOKEN` |
+| `git-token` | no | empty | as for the check action |
+| `check-ssh-key`, `ssh-key-env` | no | empty | as for the check action; the key also serves the rehearsal target when it is an ssh node. Never the apply key |
+| `repo-dir`, `targets-repository`, `targets-ref`, `targets-dir` | no | as for the check | the project repo root and where the targets are read from |
+| `ssl-verify` | no | `true` | verify `env`'s gateway TLS certificate |
+| `verify-attestation` | no | `false` | as for the check action |
+
+The action outputs `rehearsal_id` (`data.rehearsal.id`, checked against the
+shape `ign` mints before it is an output: `YYYYMMDDTHHMMSSZ-` and six lowercase
+hex characters), `verdict` (`green` or `red`), `failed_at` (`seed`, `forward`
+or `rollback` for a red rehearsal, empty for a green one), `tags_sha256`
+(`data.rehearsal.tags_sha256`, 64 lowercase hex; compare it with the check's
+`tags_sha256`) and `artifact_name`.
+
+**The job result.** The job succeeds for a green rehearsal only: exit 0,
+`data.ok` true, verdict `green`, an id of that shape, a `tags_sha256`, and the
+record in the artifact. A red rehearsal (exit 6, `data.slug`
+`deploy_rehearsal_red`) fails the job with the headline `rehearsal red at
+<failed_at>` after the artifact is uploaded; its outputs are still set (verdict
+`red`, `failed_at`) for a later job that always runs, and an apply that names
+its record is refused `rehearsal_stale`. Any other failure says that the
+production gateway was not written.
+
+**The artifact.** `ign-rehearsal-<env>[-<suffix>]-<run id>-<attempt>` (the
+output `artifact_name`) holds these files and nothing else; the stage step
+fails, and nothing is uploaded, when anything else is in the staging directory:
+
+- `deploy/<gateway>/rehearsals/<rehearsal id>.json`, the record, at the path
+  `ign` wrote it below `.ign/`;
+- `rehearsal-run/run.json`, `rehearsal-run/result.json` and
+  `rehearsal-run/events.ndjson`, the rehearsal's run directory
+  (`.ign/deploy/<rehearsal gateway>/<rehearsal id>/`) without its tag
+  pre-images and plan; they are not below `deploy/`, so the apply never copies
+  them into its `.ign/`;
+- `rehearse.stdout.json` and `rehearse.stderr.json`, `ign`'s two envelopes, at
+  the root.
+
+**The hand-over to the apply action.** The apply job downloads the artifact and
+gives the apply action its directory as `rehearsal-artifact` and the output
+`rehearsal_id` as `rehearsal-id`. The apply action looks for
+`deploy/<gateway>/rehearsals/<rehearsal-id>.json` in that directory and copies
+only `deploy/` into `.ign/deploy` of the project repo, so the record lands where
+`ign --rehearsal` reads it and nothing else does:
+
+```yaml
+  rehearse-prod:
+    needs: check-prod
+    runs-on: [self-hosted, windows, ign-deploy-prod]
+    outputs:
+      rehearsal_id: ${{ steps.rehearse.outputs.rehearsal_id }}
+      artifact_name: ${{ steps.rehearse.outputs.artifact_name }}
+    steps:
+      - id: rehearse
+        uses: TheThoughtagen/ignition-cli/.github/actions/deploy-projects-rehearse@<release tag>
+        with:
+          env: prod
+          ign-version: v1.6.0
+          release: ${{ github.ref_name }}
+          master-profile: prod
+          master-url: https://gateway.example.com:8043
+          check-token: ${{ secrets.IGN_CHECK_TOKEN_PROD }}
+          rehearsal-env: rehearsal
+          rehearsal-profile: rehearsal
+          rehearsal-url: https://rehearsal.example.com:8043
+          rehearsal-token: ${{ secrets.IGN_REHEARSAL_TOKEN }}
+          targets-ref: ${{ needs.check-prod.outputs.targets_sha }}
+          targets-token: ${{ secrets.IGN_TARGETS_TOKEN }}
+
+  apply-prod:
+    needs: [check-prod, rehearse-prod]
+    runs-on: [self-hosted, windows, ign-deploy-prod]
+    environment: prod
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.rehearse-prod.outputs.artifact_name }}
+          path: ${{ runner.temp }}/rehearsal
+      - uses: TheThoughtagen/ignition-cli/.github/actions/deploy-projects-apply@<release tag>
+        with:
+          # ... the apply inputs as above, and:
+          rehearsal-id: ${{ needs.rehearse-prod.outputs.rehearsal_id }}
+          rehearsal-artifact: ${{ runner.temp }}/rehearsal
+```
+
 Inputs of the `deploy-projects.yml` workflow (same-organization form):
 
 | Input | Required | Default | Meaning |
