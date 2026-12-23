@@ -4840,6 +4840,7 @@ fn rehearse_action_declares_its_inputs_and_outputs() {
         "ssl-verify",
         "verify-attestation",
         "git-token",
+        "project-ref",
     ];
     for name in copied {
         let want = input_contract(&check, name);
@@ -5603,6 +5604,7 @@ fn rollback_action_declares_its_inputs_and_outputs() {
         "ssl-verify",
         "verify-attestation",
         "artifact-suffix",
+        "project-ref",
     ];
     for name in copied {
         let want = input_contract(&apply, name);
@@ -5816,7 +5818,7 @@ fn rollback_action_copies_the_apply_actions_blocks_and_checks_inputs_first() {
     let project = step_named(&steps, "Checkout project");
     for line in [
         "uses: actions/checkout@v7",
-        "ref: refs/tags/${{ inputs.release }}",
+        "ref: ${{ inputs.project-ref || format('refs/tags/{0}', inputs.release) }}",
         "path: project",
         "fetch-depth: 0",
         "persist-credentials: false",
@@ -6281,6 +6283,237 @@ fn readme_documents_the_rollback_action() {
             flat.contains(needle),
             "the README's rollback section lacks {needle:?}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `project-ref`: pin the project checkout of every deploy action to a commit.
+// ---------------------------------------------------------------------------
+
+/// The four composite actions that check a project out, in the order the
+/// README documents them.
+fn project_checkout_actions() -> [(&'static str, String); 4] {
+    [
+        (CHECK_ACTION, repo_file(CHECK_ACTION)),
+        (REHEARSE_ACTION, repo_file(REHEARSE_ACTION)),
+        (APPLY_ACTION, repo_file(APPLY_ACTION)),
+        (ROLLBACK_ACTION, repo_file(ROLLBACK_ACTION)),
+    ]
+}
+
+/// A caller that deploys a release from a workflow that does not run on the
+/// release tag holds the verified release commit and must get exactly that
+/// tree. Every action that checks a project out declares an optional
+/// `project-ref` (default empty); its first step refuses anything that is not
+/// 40 lowercase hex before a checkout runs; it reaches the project checkout
+/// as `ref:` and the shell only as step environment; and a step after the
+/// checkout stops the job unless the checkout is at that commit.
+#[test]
+fn actions_pin_the_project_checkout_to_project_ref() {
+    let mut verify_steps: Vec<(&str, String)> = Vec::new();
+    for (path, text) in project_checkout_actions() {
+        assert_eq!(
+            input_contract(&text, "project-ref"),
+            ["required: false", "default: ''"],
+            "{path}: project-ref is optional and empty by default"
+        );
+
+        let steps = steps_of(&text);
+        let index = |name: &str| {
+            steps
+                .iter()
+                .position(|s| {
+                    s.lines()
+                        .next()
+                        .is_some_and(|l| l.contains(&format!("name: {name}")))
+                })
+                .unwrap_or_else(|| panic!("{path}: no step {name:?}"))
+        };
+
+        // The first validation step refuses a bad ref before any checkout.
+        let first = steps.first().expect("the action has steps");
+        assert!(
+            first.contains("      env:\n")
+                && first.contains("IGN_PROJECT_REF: ${{ inputs.project-ref }}"),
+            "{path}: the first step does not take project-ref as environment: {first}"
+        );
+        let run = run_block(first).expect("the first step runs a script");
+        assert!(
+            !run.contains("${{"),
+            "{path}: an expression inside the first run:"
+        );
+        for needle in [
+            "[[ \"$IGN_PROJECT_REF\" =~ ^[0-9a-f]{40}$ ]]",
+            "project-ref must be empty or a 40 lowercase hex commit",
+        ] {
+            assert!(
+                run.contains(needle),
+                "{path}: the first step lacks {needle:?}: {run}"
+            );
+        }
+        let checkout = index("Checkout project");
+        assert!(
+            checkout > 0,
+            "{path}: the project checkout comes after the first step"
+        );
+
+        // The project checkout takes it as `ref:`; empty means the default ref
+        // of the action (check, rehearse, apply) or the release tag (rollback).
+        let project = step_named(&steps, "Checkout project");
+        assert!(
+            project.contains("uses: actions/checkout@v7") && project.contains("path: project"),
+            "{path}: {project}"
+        );
+        let refs: Vec<&str> = project
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("ref:"))
+            .collect();
+        assert_eq!(refs.len(), 1, "{path}: one ref: in the checkout: {project}");
+        assert!(
+            refs[0].contains("inputs.project-ref"),
+            "{path}: the checkout's ref is {:?}",
+            refs[0]
+        );
+
+        // After the checkout, before ign or anything else uses the tree.
+        let verify = index("Verify project commit");
+        assert_eq!(
+            verify,
+            checkout + 1,
+            "{path}: the project commit is verified right after its checkout"
+        );
+        let step = &steps[verify];
+        for needle in [
+            "if: inputs.project-ref != ''",
+            "IGN_PROJECT_REF: ${{ inputs.project-ref }}",
+            "GIT_CONFIG_VALUE_0: 'false'",
+        ] {
+            assert!(
+                step.contains(needle),
+                "{path}: the verify step lacks {needle:?}"
+            );
+        }
+        let verify_run = run_block(step).expect("the verify step runs a script");
+        assert!(
+            !verify_run.contains("${{"),
+            "{path}: an expression inside the verify run:"
+        );
+        for needle in [
+            "[[ \"$want\" =~ ^[0-9a-f]{40}$ ]]",
+            "have=\"$(git -C project rev-parse HEAD)\"",
+            "[ \"$have\" != \"$want\" ]",
+            "exit 1",
+        ] {
+            assert!(
+                verify_run.contains(needle),
+                "{path}: the verify step lacks {needle:?}: {verify_run}"
+            );
+        }
+        verify_steps.push((path, step.trim_end().to_string()));
+
+        // The input never reaches a shell as an expression.
+        for step in &steps {
+            if let Some(run) = run_block(step) {
+                assert!(
+                    !run.contains("inputs.project-ref"),
+                    "{path}: a run: block reads the input directly:\n{run}"
+                );
+            }
+        }
+    }
+    // The same verification in all four, byte for byte.
+    for pair in verify_steps.windows(2) {
+        assert_eq!(
+            pair[0].1, pair[1].1,
+            "{} and {} verify the project commit differently",
+            pair[0].0, pair[1].0
+        );
+    }
+}
+
+/// The three actions that follow the triggering ref check it out when
+/// `project-ref` is empty (no `ref:` of their own), and the rollback action
+/// keeps checking out the release tag: `project-ref` replaces the tag only
+/// when it is set.
+#[test]
+fn project_ref_empty_keeps_each_actions_own_checkout() {
+    for (path, text) in project_checkout_actions() {
+        let steps = steps_of(&text);
+        let project = step_named(&steps, "Checkout project");
+        let ref_line = project
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("ref:"))
+            .unwrap_or_else(|| panic!("{path}: no ref: in the project checkout"));
+        if path == ROLLBACK_ACTION {
+            assert_eq!(
+                ref_line,
+                "ref: ${{ inputs.project-ref || format('refs/tags/{0}', inputs.release) }}",
+                "the rollback checkout keeps refs/tags/<release> when project-ref is empty"
+            );
+        } else {
+            assert_eq!(
+                ref_line, "ref: ${{ inputs.project-ref }}",
+                "{path}: an empty project-ref is no ref at all"
+            );
+            assert!(
+                !project.contains("refs/tags/"),
+                "{path}: the project checkout names a tag: {project}"
+            );
+        }
+    }
+}
+
+/// The README documents `project-ref` in each action's input table and tells a
+/// caller that deploys a release from a non-tag workflow to pass the release
+/// commit.
+#[test]
+fn readme_documents_project_ref() {
+    let readme = repo_file("README.md");
+    let sections = [
+        (
+            "check",
+            "Inputs of the `deploy-projects-check` action:",
+            "Inputs of the `deploy-projects-apply` action:",
+        ),
+        (
+            "apply",
+            "Inputs of the `deploy-projects-apply` action:",
+            "**Rehearsing before the apply.**",
+        ),
+        (
+            "rehearse",
+            "Inputs of the `deploy-projects-rehearse` action:",
+            "**Undoing an apply.**",
+        ),
+        (
+            "rollback",
+            "Inputs of the `deploy-projects-rollback` action:",
+            "Inputs of the `deploy-projects.yml` workflow",
+        ),
+    ];
+    for (name, open, close) in sections {
+        let section = readme
+            .split(open)
+            .nth(1)
+            .and_then(|t| t.split(close).next())
+            .unwrap_or_else(|| panic!("the README's {name} inputs table"));
+        let row = section
+            .lines()
+            .find(|l| l.starts_with("| `project-ref` |"))
+            .unwrap_or_else(|| panic!("the README's {name} table has no project-ref row"));
+        assert!(
+            row.contains("| no | empty |") && row.contains("40"),
+            "the {name} row: {row}"
+        );
+    }
+    let flat = readme.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [
+        "non-tag workflow",
+        "pass the release commit as `project-ref`",
+    ] {
+        assert!(flat.contains(needle), "the README does not say {needle:?}");
     }
 }
 

@@ -59,6 +59,10 @@ inputs:
     description: Project repo root, relative to the project checkout.
     required: false
     default: .
+  project-ref:
+    description: "Commit of the project repo to deploy: exactly 40 lowercase hex characters, or empty. When set, the project checkout is exactly that commit and the job stops if the checkout lands anywhere else. Empty keeps the checkout of refs/tags/<release>. A caller that deploys a release from a non-tag workflow (a workflow_run, a workflow_dispatch or a schedule) should pass the verified release commit."
+    required: false
+    default: ''
   ssl-verify:
     description: Verify gateway TLS certificates (exactly true or false).
     required: false
@@ -104,6 +108,7 @@ runs:
         IGN_BACKUP_TOKEN: ${{ inputs.backup-token }}
         IGN_SSH_KEY: ${{ inputs.ssh-key }}
         IGN_SSH_KEY_ENV: ${{ inputs.ssh-key-env }}
+        IGN_PROJECT_REF: ${{ inputs.project-ref }}
       run: |
         # >>> body:rollback-inputs
         set -euo pipefail
@@ -129,6 +134,12 @@ runs:
           if [ -z "$IGN_BACKUP_PROFILE" ] || [ -z "$IGN_BACKUP_URL" ] || [ -z "$IGN_BACKUP_TOKEN" ]; then
             fail "backup-profile, backup-url and backup-token must be given together (the token is the approving environment's IGN_BACKUP_TOKEN secret); nothing was undone"
           fi
+        fi
+        # The project commit a caller pins; the checkout reads the input as `ref:`, so a
+        # branch, a tag or a short hash is refused here, before anything is checked out.
+        if [ -n "$IGN_PROJECT_REF" ]; then
+          [[ "$IGN_PROJECT_REF" =~ ^[0-9a-f]{40}$ ]] \
+            || fail "project-ref must be empty or a 40 lowercase hex commit of the project repo; nothing was undone"
         fi
         echo "undoing run $IGN_RUN_ID of release $IGN_RELEASE on $IGN_ENV, targets at commit $IGN_CHECKED_TARGETS_SHA"
         # <<< body:rollback-inputs
@@ -196,10 +207,34 @@ runs:
         GIT_CONFIG_KEY_0: core.autocrlf
         GIT_CONFIG_VALUE_0: 'false'
       with:
-        ref: refs/tags/${{ inputs.release }}
+        ref: ${{ inputs.project-ref || format('refs/tags/{0}', inputs.release) }}
         path: project
         fetch-depth: 0
         persist-credentials: false
+
+    - name: Verify project commit
+      if: inputs.project-ref != ''
+      shell: bash
+      env:
+        GIT_CONFIG_COUNT: '1'
+        GIT_CONFIG_KEY_0: core.autocrlf
+        GIT_CONFIG_VALUE_0: 'false'
+        IGN_PROJECT_REF: ${{ inputs.project-ref }}
+      run: |
+        # >>> body:verify-project-sha
+        set -euo pipefail
+        want="$IGN_PROJECT_REF"
+        if ! [[ "$want" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::project-ref is not a 40 lowercase hex commit"
+          exit 1
+        fi
+        have="$(git -C project rev-parse HEAD)"
+        if [ "$have" != "$want" ]; then
+          echo "::error::the project checkout is at $have, not the project-ref commit ($want)"
+          exit 1
+        fi
+        echo "project: checked out $have"
+        # <<< body:verify-project-sha
 
     - name: Checkout targets
       uses: actions/checkout@v7

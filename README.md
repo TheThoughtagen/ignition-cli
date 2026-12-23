@@ -7200,6 +7200,21 @@ checkout is anywhere else, so a branch that moves between the check and the
 approval cannot change the host, `data_dir`, `known_hosts` pin or gateway name
 the approved artifact lands on.
 
+**The project commit.** By default the check, rehearse and apply actions check
+the project out at the commit that triggered the workflow, and the rollback
+action checks out `refs/tags/<release>`. A caller that deploys a release from a
+non-tag workflow (a `workflow_run`, a `workflow_dispatch` on the default
+branch, a schedule) would deploy the tip of the branch the workflow ran on, not
+the release, so it should pass the release commit as `project-ref` to every one
+of the four actions it uses. `project-ref` is exactly 40 lowercase hex
+characters; a branch, a tag or an abbreviated hash is refused in the action's
+first step, before anything is checked out. The project checkout then reads it
+as its `ref:`, and a step right after the checkout stops the job unless
+`git rev-parse HEAD` in the project checkout equals it. Empty (the default)
+leaves each action's checkout as it was. `release` is still required: the
+check, rehearse and apply actions give it to `ign` as `--release`, and the
+rollback action only uses it to pick the checkout when `project-ref` is empty.
+
 Inputs of the `deploy-projects-check` action:
 
 | Input | Required | Default | Meaning |
@@ -7214,6 +7229,7 @@ Inputs of the `deploy-projects-check` action:
 | `check-ssh-key` | no | empty | the check's ssh private key text (`IGN_CHECK_SSH_KEY`); never the apply key |
 | `ssh-key-env` | no | empty | the env var NAME that the target's `nodes.*.ssh.key_env` names, for example `DEPLOY_SSH_KEY`; it receives `check-ssh-key`. It must not be `PATH`, `HOME`, `BASH_ENV`, `ENV`, `IFS`, `SHELLOPTS`, `PS4`, `CDPATH`, or a name starting with `GITHUB_`, `RUNNER_`, `ACTIONS_`, `IGNITION_`, `IGN_`, `LD_` or `DYLD_` |
 | `repo-dir` | no | `.` | the project repo root, relative to the project checkout |
+| `project-ref` | no | empty | the commit of the project repo to deploy: exactly 40 lowercase hex characters (see **The project commit** above). The project checkout is exactly that commit and the action stops if it lands anywhere else. Empty checks out the ref the workflow ran on |
 | `targets-repository`, `targets-ref`, `targets-dir` | no | see above | where the targets are read from |
 | `ssl-verify` | no | `true` | verify gateway TLS certificates |
 | `verify-attestation` | no | `false` | `true` also verifies the release asset's build-provenance attestation with `gh attestation verify` before it is extracted or run; exactly `true` or `false`; needs `gh` and a release after `v1.6.0-rc.2` |
@@ -7234,6 +7250,7 @@ Inputs of the `deploy-projects-apply` action:
 | `artifact-suffix` | no | empty | a discriminator for the deploy-records artifact name `ign-deploy-projects-<env>[-<suffix>]-<run id>-<attempt>`. Set a different one for each apply of the same `env` in one workflow run (two projects, two `repo-dir`s, a matrix): the artifact upload rejects a second artifact with the same name. Empty, or 1 to 40 letters, digits, `.`, `_` or `-`, starting with a letter or digit |
 | `ssh-key-env` | no | empty | the env var NAME that the target's `nodes.*.ssh.key_env` names, for example `DEPLOY_SSH_KEY`; it receives `ssh-key`. It must not be `PATH`, `HOME`, `BASH_ENV`, `ENV`, `IFS`, `SHELLOPTS`, `PS4`, `CDPATH`, or a name starting with `GITHUB_`, `RUNNER_`, `ACTIONS_`, `IGNITION_`, `IGN_`, `LD_` or `DYLD_` |
 | `repo-dir`, `targets-repository`, `targets-dir` | no | as for the check | the project repo root and where the targets are read from |
+| `project-ref` | no | empty | as for the check action: the 40 lowercase hex commit of the project repo to deploy, or empty |
 | `designers-timeout` | no | `600` | seconds to wait for open Designer sessions, 1 to 86400 |
 | `ssl-verify` | no | `true` | verify gateway TLS certificates |
 | `verify-attestation` | no | `false` | as for the check action |
@@ -7283,6 +7300,7 @@ Inputs of the `deploy-projects-rehearse` action:
 | `git-token` | no | empty | as for the check action |
 | `check-ssh-key`, `ssh-key-env` | no | empty | as for the check action; the key also serves the rehearsal target when it is an ssh node. Never the apply key |
 | `repo-dir`, `targets-repository`, `targets-ref`, `targets-dir` | no | as for the check | the project repo root and where the targets are read from |
+| `project-ref` | no | empty | as for the check action: the 40 lowercase hex commit of the project repo to deploy, or empty |
 | `ssl-verify` | no | `true` | verify `env`'s gateway TLS certificate |
 | `verify-attestation` | no | `false` | as for the check action |
 
@@ -7404,6 +7422,7 @@ Inputs of the `deploy-projects-rollback` action:
 | `targets-sha` | yes | | the commit of `targets-repository` the apply read: the check job's `targets_sha` output (40 lowercase hex). The action reads the targets at exactly this commit and stops if the checkout is anywhere else |
 | `ssh-key`, `ssh-key-env` | no | empty | as for the apply action |
 | `repo-dir`, `targets-repository`, `targets-dir` | no | as for the apply | the project repo root and where the targets are read from |
+| `project-ref` | no | empty | as for the check action: the 40 lowercase hex commit of the project repo to deploy. Set, the project checkout is exactly that commit; empty keeps `refs/tags/<release>` |
 | `ssl-verify` | no | `true` | verify gateway TLS certificates |
 | `verify-attestation` | no | `false` | as for the check action |
 | `artifact-suffix` | no | empty | a discriminator for the artifact name below, as for the apply action. Set a different one for each undo of the same `env` in one workflow run |

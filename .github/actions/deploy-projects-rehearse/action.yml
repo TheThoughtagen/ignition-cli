@@ -61,6 +61,10 @@ inputs:
     description: Project repo root, relative to the project checkout.
     required: false
     default: .
+  project-ref:
+    description: "Commit of the project repo to deploy: exactly 40 lowercase hex characters, or empty. When set, the project checkout is exactly that commit and the job stops if the checkout lands anywhere else. Empty keeps the checkout of the ref the workflow ran on. A caller that deploys a release from a non-tag workflow (a workflow_run, a workflow_dispatch or a schedule) should pass the verified release commit."
+    required: false
+    default: ''
   targets-repository:
     description: Repository holding targets/<env>.yaml, targets/<rehearsal-env>.yaml and the known_hosts files, as owner/name.
     required: false
@@ -115,6 +119,7 @@ runs:
       env:
         IGN_ENV: ${{ inputs.env }}
         IGN_REHEARSAL_ENV: ${{ inputs.rehearsal-env }}
+        IGN_PROJECT_REF: ${{ inputs.project-ref }}
       run: |
         # >>> body:rehearse-inputs
         set -euo pipefail
@@ -123,6 +128,12 @@ runs:
         [[ "$IGN_REHEARSAL_ENV" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || fail "rehearsal-env must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}"
         [ "$IGN_REHEARSAL_ENV" != "$IGN_ENV" ] \
           || fail "rehearsal-env must differ from env: a rehearsal never runs on the environment it rehearses"
+        # The project commit a caller pins; the checkout reads the input as `ref:`, so a
+        # branch, a tag or a short hash is refused here, before anything is checked out.
+        if [ -n "$IGN_PROJECT_REF" ]; then
+          [[ "$IGN_PROJECT_REF" =~ ^[0-9a-f]{40}$ ]] \
+            || fail "project-ref must be empty or a 40 lowercase hex commit of the project repo; nothing was rehearsed"
+        fi
         echo "rehearsing $IGN_ENV on $IGN_REHEARSAL_ENV"
         # <<< body:rehearse-inputs
 
@@ -188,9 +199,34 @@ runs:
         GIT_CONFIG_KEY_0: core.autocrlf
         GIT_CONFIG_VALUE_0: 'false'
       with:
+        ref: ${{ inputs.project-ref }}
         path: project
         fetch-depth: 0
         persist-credentials: false
+
+    - name: Verify project commit
+      if: inputs.project-ref != ''
+      shell: bash
+      env:
+        GIT_CONFIG_COUNT: '1'
+        GIT_CONFIG_KEY_0: core.autocrlf
+        GIT_CONFIG_VALUE_0: 'false'
+        IGN_PROJECT_REF: ${{ inputs.project-ref }}
+      run: |
+        # >>> body:verify-project-sha
+        set -euo pipefail
+        want="$IGN_PROJECT_REF"
+        if ! [[ "$want" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::project-ref is not a 40 lowercase hex commit"
+          exit 1
+        fi
+        have="$(git -C project rev-parse HEAD)"
+        if [ "$have" != "$want" ]; then
+          echo "::error::the project checkout is at $have, not the project-ref commit ($want)"
+          exit 1
+        fi
+        echo "project: checked out $have"
+        # <<< body:verify-project-sha
 
     - name: Checkout targets
       uses: actions/checkout@v7
