@@ -1845,6 +1845,7 @@ impl CoreError {
                     || reason.starts_with("--artifact-sha256 ")
                     || reason.starts_with("--release ")
                     || reason.starts_with("--allow-first-change ")
+                    || reason.starts_with("--allow-release-drift ")
                     || reason.starts_with("deploy projects needs --artifact-sha256")
                     || reason.starts_with("--tags-sha256 ")
                     || reason.starts_with("deploy projects needs --tags-sha256")
@@ -4278,6 +4279,7 @@ mod tests {
             "--artifact-sha256 must be 64 lowercase hex characters",
             "--release <tag>: not a semver tag (for example v1.4.0)",
             "--allow-first-change <reason>: the reason is 1 to 500 characters",
+            "--allow-release-drift <reason>: the reason is 1 to 500 characters",
             "deploy projects needs --artifact-sha256 when --json is given",
             "--tags-sha256 must be 64 lowercase hex characters",
             "deploy projects needs --tags-sha256 when --json is given",
