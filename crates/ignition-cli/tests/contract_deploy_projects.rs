@@ -4072,7 +4072,12 @@ fn apply_action_destructive_headline_names_release_drift() {
         line.contains("release drift") && line.contains("match neither release"),
         "{line}"
     );
-    assert!(line.contains("never passes the allow flags"), "{line}");
+    // I5: the action passes `--allow-downgrade` when its input says so,
+    // and no other allow flag.
+    assert!(
+        line.contains("passes only --allow-downgrade, and only when allow-downgrade is true"),
+        "{line}"
+    );
 }
 
 /// 27-36 (WR-07, the 27-26 checkpoint, option-a): the apply action names a git
@@ -4924,6 +4929,7 @@ fn rehearse_action_declares_its_inputs_and_outputs() {
         "verify-attestation",
         "git-token",
         "project-ref",
+        "allow-downgrade",
     ];
     for name in copied {
         let want = input_contract(&check, name);
@@ -5042,7 +5048,8 @@ fn rehearse_action_runs_ign_rehearse() {
         flat,
         "\"$IGN_BIN\" deploy projects --env \"$IGN_ENV\" --release \"$IGN_RELEASE\" \
          --repo \"$repo\" --targets \"$IGN_TARGETS_DIR\" --rehearse \"$IGN_REHEARSAL_ENV\" \
-         ${first_change_args[@]+\"${first_change_args[@]}\"} --yes --json"
+         ${first_change_args[@]+\"${first_change_args[@]}\"} \
+         ${downgrade_args[@]+\"${downgrade_args[@]}\"} --yes --json"
     );
     for never in [
         "--artifact-sha256",
@@ -5133,6 +5140,99 @@ fn rehearse_action_runs_ign_rehearse() {
     assert!(
         text.contains(unset_list),
         "the rehearse action keeps the check action's unset list:\n{unset_list}"
+    );
+}
+
+/// I5: the check, rehearse and apply actions take `allow-downgrade`, exactly
+/// `true` or `false` and `false` by default, and pass `--allow-downgrade` to
+/// ign only for `true`; anything else stops the job before ign runs. The
+/// README documents the input for each.
+#[test]
+fn actions_pass_allow_downgrade() {
+    let readme = repo_file("README.md");
+    for (path, step_name) in [
+        (CHECK_ACTION, "Run ign deploy projects --check"),
+        (REHEARSE_ACTION, "Run ign deploy projects --rehearse"),
+        (APPLY_ACTION, "Run ign deploy projects"),
+    ] {
+        let text = repo_file(path);
+        assert_eq!(
+            input_contract(&text, "allow-downgrade"),
+            ["required: false", "default: 'false'"],
+            "{path}"
+        );
+        let steps = steps_of(&text);
+        let step = step_named(&steps, step_name);
+        assert!(
+            step.contains("IGN_ALLOW_DOWNGRADE: ${{ inputs.allow-downgrade }}"),
+            "{path}: {step}"
+        );
+        let code = code_of(&run_block(step).expect("a script"));
+        for line in [
+            "downgrade_args=()",
+            "case \"${IGN_ALLOW_DOWNGRADE:-}\" in",
+            "true) downgrade_args=(--allow-downgrade) ;;",
+            "false) ;;",
+            "*) fail \"allow-downgrade must be exactly true or false\" ;;",
+        ] {
+            assert!(code.contains(line), "{path}: lacks {line}");
+        }
+        assert_eq!(code.matches("--allow-downgrade").count(), 1, "{path}");
+        let built = code.find("downgrade_args=()").expect("built");
+        let ign = code.find("\"$IGN_BIN\" deploy projects").expect("ign");
+        assert!(built < ign, "{path}: the flag is built before ign runs");
+        assert!(
+            code[ign..].contains("${downgrade_args[@]+\"${downgrade_args[@]}\"}"),
+            "{path}"
+        );
+    }
+    for table in [
+        "Inputs of the `deploy-projects-check` action",
+        "Inputs of the `deploy-projects-apply` action",
+        "Inputs of the `deploy-projects-rehearse` action",
+    ] {
+        let at = readme
+            .find(table)
+            .unwrap_or_else(|| panic!("the README lacks {table}"));
+        let rest = &readme[at..];
+        let end = rest[1..]
+            .find("\nInputs of the ")
+            .map_or(rest.len(), |e| e + 1);
+        assert!(
+            rest[..end].contains("| `allow-downgrade` |"),
+            "{table} lacks allow-downgrade"
+        );
+    }
+}
+
+/// I5: `--rehearse` accepts `--allow-downgrade`, so a downgrade can be
+/// rehearsed; `--rollback-run` still refuses it as a usage error.
+#[tokio::test]
+async fn rehearse_accepts_allow_downgrade_and_rollback_run_refuses_it() {
+    let fx = fixture();
+    let server = MockServer::start().await;
+    let mut rehearse = check_args(&fx, "dev");
+    rehearse.retain(|a| a != "--check");
+    rehearse.extend(
+        ["--rehearse", "rig", "--allow-downgrade", "--yes"]
+            .iter()
+            .map(|s| (*s).to_string()),
+    );
+    let out = run(&server, &rehearse);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("cannot be used with"),
+        "clap refused --rehearse with --allow-downgrade: {stderr}"
+    );
+    let out = run(
+        &server,
+        &rollback_args(&fx, "20261015T142233Z-a1b2c3", &["--allow-downgrade"]),
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot be used with"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 

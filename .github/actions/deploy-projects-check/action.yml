@@ -62,6 +62,10 @@ inputs:
     description: "Name of the environment variable that the target's nodes.*.ssh.key_env names, for example DEPLOY_SSH_KEY. It must not be PATH, HOME, BASH_ENV, ENV, IFS, SHELLOPTS, PS4 or CDPATH, and must not start with GITHUB_, RUNNER_, ACTIONS_, IGNITION_, IGN_, LD_ or DYLD_. Receives the check-ssh-key input, unless targets/<env>.yaml declares a read login (nodes.*.ssh.read.key_env): then the key is exported under that name, which ign uses for this read-only run."
     required: false
     default: ''
+  allow-downgrade:
+    description: "Exactly true or false, default false. When true, ign is passed --allow-downgrade, so a release older than the one the gateway last received from ign may replace it (a rollback to an older release); without it that is refused as a downgrade. Anything else stops the job before ign runs. Give the check, the rehearsal and the apply of one deploy the same value."
+    required: false
+    default: 'false'
   check-ssh-key:
     description: Private key text for the check's ssh target (the .git probe and the release-record read). Never the apply key.
     required: false
@@ -453,6 +457,7 @@ runs:
         IGN_MASTER_TOKEN: ${{ inputs.check-token }}
         IGN_BACKUP_TOKEN: ''
         IGNITION_GIT_TOKEN: ${{ inputs.git-token }}
+        IGN_ALLOW_DOWNGRADE: ${{ inputs.allow-downgrade }}
       run: |
         # >>> body:run-check
         # >>> shared:ign-env
@@ -525,6 +530,12 @@ runs:
         if ! [[ "$IGN_RELEASE" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$ ]]; then
           fail "release must be a tag such as v1.4.0"
         fi
+        downgrade_args=()
+        case "${IGN_ALLOW_DOWNGRADE:-}" in
+          true) downgrade_args=(--allow-downgrade) ;;
+          false) ;;
+          *) fail "allow-downgrade must be exactly true or false" ;;
+        esac
         case "$IGN_REPO_DIR" in
           /*|?:*|*\\*) fail "repo-dir must be a relative path inside the project checkout" ;;
         esac
@@ -545,7 +556,7 @@ runs:
         targets_args=(--targets "$IGN_TARGETS_DIR")
         set +e
         "$IGN_BIN" deploy projects --env "$IGN_ENV" --release "$IGN_RELEASE" \
-          --repo "$repo" "${targets_args[@]}" --check --json \
+          --repo "$repo" "${targets_args[@]}" ${downgrade_args[@]+"${downgrade_args[@]}"} --check --json \
           > "$out/projects.stdout.json" 2> "$out/projects.stderr.json"
         rc=$?
         set -e

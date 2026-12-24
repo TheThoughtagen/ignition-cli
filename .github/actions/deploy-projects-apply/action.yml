@@ -93,6 +93,10 @@ inputs:
     description: "When exactly true, also verify the GitHub build-provenance attestation of the downloaded ign release asset with gh attestation verify, after the sha256 check and before the asset is extracted or run. Exactly true or false. It needs gh on the runner's PATH and a release built after attestations were added; v1.6.0-rc.2 and earlier have none. The sha256 check always runs."
     required: false
     default: 'false'
+  allow-downgrade:
+    description: "Exactly true or false, default false. When true, ign is passed --allow-downgrade, so a release older than the one the gateway last received from ign may replace it (a rollback to an older release); without it that is refused as a downgrade. Anything else stops the job before ign runs. Give the check, the rehearsal and the apply of one deploy the same value."
+    required: false
+    default: 'false'
   rehearsal-id:
     description: "The id of a green rehearsal of the same inputs (the run id a rehearse run printed: 20261015T142233Z-a1b2c3), passed to ign as --rehearsal. A target whose targets/<env>.yaml declares require_rehearsal: true refuses a tag-owning apply without one (rehearsal_required), and ign refuses a record that is red or whose hashes or ign version differ from this apply's (rehearsal_stale); both leave the gateway untouched. Give it with rehearsal-artifact, or leave both empty."
     required: false
@@ -128,6 +132,7 @@ runs:
         IGN_REHEARSAL_ID: ${{ inputs.rehearsal-id }}
         IGN_REHEARSAL_ARTIFACT: ${{ inputs.rehearsal-artifact }}
         IGN_PROJECT_REF: ${{ inputs.project-ref }}
+        IGN_ALLOW_DOWNGRADE: ${{ inputs.allow-downgrade }}
       run: |
         # >>> body:apply-handoff
         set -euo pipefail
@@ -168,6 +173,10 @@ runs:
           [[ "$IGN_PROJECT_REF" =~ ^[0-9a-f]{40}$ ]] \
             || fail "project-ref must be empty or a 40 lowercase hex commit of the project repo; nothing was applied"
         fi
+        case "$IGN_ALLOW_DOWNGRADE" in
+          true|false) ;;
+          *) fail "allow-downgrade must be exactly true or false; nothing was applied" ;;
+        esac
         echo "checked artifact_sha256 $IGN_ARTIFACT_SHA256 at targets commit $IGN_CHECKED_TARGETS_SHA"
         if [ -n "$IGN_TAGS_SHA256" ]; then echo "checked tags_sha256 $IGN_TAGS_SHA256"; fi
         # <<< body:apply-handoff
@@ -481,6 +490,7 @@ runs:
         IGN_DESIGNERS_TIMEOUT: ${{ inputs.designers-timeout }}
         IGN_REHEARSAL_ID: ${{ inputs.rehearsal-id }}
         IGN_REHEARSAL_ARTIFACT: ${{ inputs.rehearsal-artifact }}
+        IGN_ALLOW_DOWNGRADE: ${{ inputs.allow-downgrade }}
       run: |
         # >>> body:run-apply
         # >>> shared:ign-env
@@ -553,6 +563,12 @@ runs:
         if ! [[ "$IGN_RELEASE" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$ ]]; then
           fail "release must be a tag such as v1.4.0"
         fi
+        downgrade_args=()
+        case "${IGN_ALLOW_DOWNGRADE:-}" in
+          true) downgrade_args=(--allow-downgrade) ;;
+          false) ;;
+          *) fail "allow-downgrade must be exactly true or false" ;;
+        esac
         case "$IGN_REPO_DIR" in
           /*|?:*|*\\*) fail "repo-dir must be a relative path inside the project checkout" ;;
         esac
@@ -669,7 +685,7 @@ runs:
         "$IGN_BIN" deploy projects --env "$IGN_ENV" --release "$IGN_RELEASE" \
           --repo "$repo" "${targets_args[@]}" \
           --artifact-sha256 "$IGN_ARTIFACT_SHA256" ${tags_args[@]+"${tags_args[@]}"} \
-          ${rehearsal_args[@]+"${rehearsal_args[@]}"} \
+          ${rehearsal_args[@]+"${rehearsal_args[@]}"} ${downgrade_args[@]+"${downgrade_args[@]}"} \
           --designers wait --designers-timeout "$((10#$IGN_DESIGNERS_TIMEOUT))" \
           --yes --json \
           > "$out/projects.stdout.json" 2> "$out/projects.stderr.json"
@@ -967,7 +983,7 @@ runs:
               }
               if (err && err.code === 'destructive_change_refused') {
                 return result(false, 'destructive_refused',
-                  prefix + ' refused: the deploy is a downgrade or a first change, or release drift (live files or tags that match neither release), this workflow never passes the allow flags, and nothing was written',
+                  prefix + ' refused: the deploy is a downgrade or a first change, or release drift (live files or tags that match neither release); this action passes only --allow-downgrade, and only when allow-downgrade is true; nothing was written',
                   errDetails());
               }
               return result(false, 'usage', prefix + ' failed: pipeline bug (exit 2' + (err && err.code ? ', ' + str(err.code) : '') + ')',

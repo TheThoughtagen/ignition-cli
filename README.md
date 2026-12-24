@@ -7239,6 +7239,7 @@ Inputs of the `deploy-projects-check` action:
 | `git-token` | no | empty | a token with read access to the project repo's remote over https, for `ign`'s own git reads (`IGNITION_GIT_TOKEN` in the `ign` step's environment). Empty for an ssh remote. The project checkout is always `fetch-depth: 0` |
 | `check-ssh-key` | no | empty | the check's ssh private key text (`IGN_CHECK_SSH_KEY`); never the apply key |
 | `ssh-key-env` | no | empty | the env var NAME that the target's `nodes.*.ssh.key_env` names, for example `DEPLOY_SSH_KEY`; it receives `check-ssh-key`. When `targets/<env>.yaml` declares `nodes.*.ssh.read` with a `key_env`, the key is exported under that name instead (every read login must name the same one, or the job stops), and the same refusal rules apply to it. It must not be `PATH`, `HOME`, `BASH_ENV`, `ENV`, `IFS`, `SHELLOPTS`, `PS4`, `CDPATH`, or a name starting with `GITHUB_`, `RUNNER_`, `ACTIONS_`, `IGNITION_`, `IGN_`, `LD_` or `DYLD_` |
+| `allow-downgrade` | no | `false` | exactly `true` or `false` (anything else stops the job before ign runs); `true` passes `--allow-downgrade`, so a release older than the one the gateway last received is checked as a rollback instead of refused as a downgrade. Give the check, the rehearsal and the apply of one deploy the same value |
 | `repo-dir` | no | `.` | the project repo root, relative to the project checkout |
 | `project-ref` | no | empty | the commit of the project repo to deploy: exactly 40 lowercase hex characters (see **The project commit** above). The project checkout is exactly that commit and the action stops if it lands anywhere else. Empty checks out the ref the workflow ran on |
 | `targets-repository`, `targets-ref`, `targets-dir` | no | see above | where the targets are read from |
@@ -7260,6 +7261,7 @@ Inputs of the `deploy-projects-apply` action:
 | `ssh-key` | no | empty | the apply's ssh private key text: the environment's `IGN_SSH_KEY`. Required when `ssh-key-env` is set |
 | `artifact-suffix` | no | empty | a discriminator for the deploy-records artifact name `ign-deploy-projects-<env>[-<suffix>]-<run id>-<attempt>`. Set a different one for each apply of the same `env` in one workflow run (two projects, two `repo-dir`s, a matrix): the artifact upload rejects a second artifact with the same name. Empty, or 1 to 40 letters, digits, `.`, `_` or `-`, starting with a letter or digit |
 | `ssh-key-env` | no | empty | the env var NAME that the target's `nodes.*.ssh.key_env` names, for example `DEPLOY_SSH_KEY`; it receives `ssh-key`. It must not be `PATH`, `HOME`, `BASH_ENV`, `ENV`, `IFS`, `SHELLOPTS`, `PS4`, `CDPATH`, or a name starting with `GITHUB_`, `RUNNER_`, `ACTIONS_`, `IGNITION_`, `IGN_`, `LD_` or `DYLD_` |
+| `allow-downgrade` | no | `false` | as for the check action: `true` passes `--allow-downgrade` to the apply, which then deploys a release older than the one the gateway last received (a rollback to an older release); refused before anything is applied unless exactly `true` or `false` |
 | `repo-dir`, `targets-repository`, `targets-dir` | no | as for the check | the project repo root and where the targets are read from |
 | `project-ref` | no | empty | as for the check action: the 40 lowercase hex commit of the project repo to deploy, or empty |
 | `designers-timeout` | no | `600` | seconds to wait for open Designer sessions, 1 to 86400 |
@@ -7310,6 +7312,7 @@ Inputs of the `deploy-projects-rehearse` action:
 | `targets-token` | yes | | `IGN_TARGETS_TOKEN` |
 | `git-token` | no | empty | as for the check action |
 | `check-ssh-key`, `ssh-key-env` | no | empty | as for the check action: the key is exported under the read login's `key_env` of `targets/<env>.yaml` when it declares one, else under `ssh-key-env`. It is also exported under `ssh-key-env` when that is set, for the rehearsal target when it is an ssh node. Never the apply key |
+| `allow-downgrade` | no | `false` | as for the check action: `true` passes `--allow-downgrade` to `--rehearse`, so a downgrade is rehearsed before its apply |
 | `repo-dir`, `targets-repository`, `targets-ref`, `targets-dir` | no | as for the check | the project repo root and where the targets are read from |
 | `project-ref` | no | empty | as for the check action: the 40 lowercase hex commit of the project repo to deploy, or empty |
 | `ssl-verify` | no | `true` | verify `env`'s gateway TLS certificate |
@@ -7575,8 +7578,11 @@ the tag-delete route on the target. The apply action does not pass
 or a recorded tag group fails the job as `tag_removal_refused` (gate
 `tag_removal`) with nothing
 written, until the removal is reverted in the repo or applied outside CI under
-review. Neither the actions nor the workflow pass `--allow-downgrade`,
-`--allow-first-change` or `--allow-release-drift`: a downgrade, a first change
+review. The check, rehearse and apply actions pass `--allow-downgrade` only
+when their `allow-downgrade` input is `true`; the `deploy-projects.yml`
+workflow never passes it. No action or workflow passes
+`--allow-first-change` (outside the rehearse action's input) or
+`--allow-release-drift`. Without those flags a downgrade, a first change
 to a project, the first `ign` deploy of an owned tag provider that adds or
 changes tags, or a deploy over live files or tags that equal neither the
 previous release nor this one (release drift, see `deploy projects`), is
