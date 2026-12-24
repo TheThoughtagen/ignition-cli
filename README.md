@@ -6665,7 +6665,7 @@ jobs:
       master-profile: prod
       master-url: https://gateway.example.com:8043
       # Optional: read targets/<env>.yaml from the infrastructure repository.
-      targets-repository: WhiskeyHouse/whk-onprem-infra-iac
+      targets-repository: my-org/gateway-targets
       targets-ref: v2026.10.1
       targets-dir: ignition
     secrets:
@@ -6687,7 +6687,7 @@ jobs:
       runs-on: '["self-hosted", "windows", "ign-deploy"]'
       master-profile: prod
       master-url: https://gateway.example.com:8043
-      targets-repository: WhiskeyHouse/whk-onprem-infra-iac
+      targets-repository: my-org/gateway-targets
       targets-ref: v2026.10.1
       targets-dir: ignition
     secrets:
@@ -6698,7 +6698,7 @@ jobs:
 ```
 
 The three `targets-*` inputs are optional and the example shows them for
-a gateway-config repo whose targets live in `whk-onprem-infra-iac`
+a gateway-config repo whose targets live in a separate infrastructure repository
 ([`--targets DIR`](#declared-gateway-deploy-ign-deploy)). Leave `targets-repository` out and the
 workflows read `targets/<env>.yaml` from the caller repository, exactly as
 before. When it is set, the workflows check that repository out read-only into
@@ -6937,6 +6937,7 @@ jobs:
           master-profile: dev
           master-url: https://dev-gateway.example.com:8043
           ssh-key-env: DEPLOY_SSH_KEY
+          targets-repository: my-org/gateway-targets
           targets-ref: v2026.10.1
           check-token: ${{ secrets.IGN_CHECK_TOKEN_DEV }}
           check-ssh-key: ${{ secrets.IGN_CHECK_SSH_KEY }}
@@ -6959,6 +6960,7 @@ jobs:
           master-url: https://dev-gateway.example.com:8043
           ssh-key-env: DEPLOY_SSH_KEY
           artifact-sha256: ${{ needs.check-dev.outputs.artifact_sha256 }}
+          targets-repository: my-org/gateway-targets
           targets-sha: ${{ needs.check-dev.outputs.targets_sha }}
           tags-sha256: ${{ needs.check-dev.outputs.tags_sha256 }}
           master-token: ${{ secrets.IGN_MASTER_TOKEN }}
@@ -6982,6 +6984,7 @@ jobs:
           master-profile: prod
           master-url: https://gateway.example.com:8043
           ssh-key-env: DEPLOY_SSH_KEY
+          targets-repository: my-org/gateway-targets
           targets-ref: v2026.10.1
           check-token: ${{ secrets.IGN_CHECK_TOKEN_PROD }}
           check-ssh-key: ${{ secrets.IGN_CHECK_SSH_KEY }}
@@ -7004,6 +7007,7 @@ jobs:
           master-url: https://gateway.example.com:8043
           ssh-key-env: DEPLOY_SSH_KEY
           artifact-sha256: ${{ needs.check-prod.outputs.artifact_sha256 }}
+          targets-repository: my-org/gateway-targets
           targets-sha: ${{ needs.check-prod.outputs.targets_sha }}
           tags-sha256: ${{ needs.check-prod.outputs.tags_sha256 }}
           master-token: ${{ secrets.IGN_MASTER_TOKEN }}
@@ -7042,6 +7046,11 @@ What the template does:
 **Same organization: the reusable workflow.** A caller in the same organization
 or enterprise as `TheThoughtagen/ignition-cli` may instead call
 `deploy-projects.yml`, which runs the same two actions from its own commit.
+The workflow has no `project-ref` input: it checks out the commit that
+triggered the caller's run. Called on a tag push, that is the release; a caller
+that is not triggered by a tag (`workflow_dispatch` on a branch, a branch
+push) deploys the commit that triggered it, under whatever `release` name it
+passes. Call it from a tag push, or use the actions with `project-ref`.
 
 <!-- deploy-projects-same-org -->
 ```yaml
@@ -7064,6 +7073,7 @@ jobs:
       master-profile: dev
       master-url: https://dev-gateway.example.com:8043
       ssh-key-env: DEPLOY_SSH_KEY
+      targets-repository: my-org/gateway-targets
       targets-ref: v2026.10.1
     secrets: inherit
 
@@ -7081,6 +7091,7 @@ jobs:
       master-profile: prod
       master-url: https://gateway.example.com:8043
       ssh-key-env: DEPLOY_SSH_KEY
+      targets-repository: my-org/gateway-targets
       targets-ref: v2026.10.1
     secrets: inherit
 ```
@@ -7194,7 +7205,7 @@ Re-run the `v1.4.0` workflow run if it must still be deployed. The record the
 deploy writes is replaced atomically, so a torn read is not possible even when
 a check overlaps an apply.
 
-**Targets.** `targets-repository` (default `WhiskeyHouse/whk-onprem-infra-iac`),
+**Targets.** `targets-repository` (required, `owner/name`; there is no default),
 `targets-ref` (default `main`) and `targets-dir` (default
 `ignition`) name the folder that holds `targets/<env>.yaml` and the
 `known_hosts` files ([`--targets DIR`](#declared-gateway-deploy-ign-deploy)).
@@ -7242,7 +7253,8 @@ Inputs of the `deploy-projects-check` action:
 | `allow-downgrade` | no | `false` | exactly `true` or `false` (anything else stops the job before ign runs); `true` passes `--allow-downgrade`, so a release older than the one the gateway last received is checked as a rollback instead of refused as a downgrade. Give the check, the rehearsal and the apply of one deploy the same value |
 | `repo-dir` | no | `.` | the project repo root, relative to the project checkout |
 | `project-ref` | no | empty | the commit of the project repo to deploy: exactly 40 lowercase hex characters (see **The project commit** above). The project checkout is exactly that commit and the action stops if it lands anywhere else. Empty checks out the ref the workflow ran on |
-| `targets-repository`, `targets-ref`, `targets-dir` | no | see above | where the targets are read from |
+| `targets-repository` | yes | | `owner/name` of the repository that holds `targets/<env>.yaml` and the `known_hosts` files; there is no default |
+| `targets-ref`, `targets-dir` | no | see above | where in it the targets are read from |
 | `ssl-verify` | no | `true` | verify gateway TLS certificates |
 | `verify-attestation` | no | `false` | `true` also verifies the release asset's build-provenance attestation with `gh attestation verify` before it is extracted or run; exactly `true` or `false`; needs `gh` and a release after `v1.6.0-rc.2` |
 
@@ -7262,7 +7274,8 @@ Inputs of the `deploy-projects-apply` action:
 | `artifact-suffix` | no | empty | a discriminator for the deploy-records artifact name `ign-deploy-projects-<env>[-<suffix>]-<run id>-<attempt>`. Set a different one for each apply of the same `env` in one workflow run (two projects, two `repo-dir`s, a matrix): the artifact upload rejects a second artifact with the same name. Empty, or 1 to 40 letters, digits, `.`, `_` or `-`, starting with a letter or digit |
 | `ssh-key-env` | no | empty | the env var NAME that the target's `nodes.*.ssh.key_env` names, for example `DEPLOY_SSH_KEY`; it receives `ssh-key`. It must not be `PATH`, `HOME`, `BASH_ENV`, `ENV`, `IFS`, `SHELLOPTS`, `PS4`, `CDPATH`, or a name starting with `GITHUB_`, `RUNNER_`, `ACTIONS_`, `IGNITION_`, `IGN_`, `LD_` or `DYLD_` |
 | `allow-downgrade` | no | `false` | as for the check action: `true` passes `--allow-downgrade` to the apply, which then deploys a release older than the one the gateway last received (a rollback to an older release); refused before anything is applied unless exactly `true` or `false` |
-| `repo-dir`, `targets-repository`, `targets-dir` | no | as for the check | the project repo root and where the targets are read from |
+| `targets-repository` | yes | | as for the check |
+| `repo-dir`, `targets-dir` | no | as for the check | the project repo root and where the targets are read from |
 | `project-ref` | no | empty | as for the check action: the 40 lowercase hex commit of the project repo to deploy, or empty |
 | `designers-timeout` | no | `600` | seconds to wait for open Designer sessions, 1 to 86400 |
 | `ssl-verify` | no | `true` | verify gateway TLS certificates |
@@ -7327,7 +7340,8 @@ Inputs of the `deploy-projects-rehearse` action:
 | `git-token` | no | empty | as for the check action |
 | `check-ssh-key`, `ssh-key-env` | no | empty | as for the check action: the key is exported under the read login's `key_env` of `targets/<env>.yaml` when it declares one, else under `ssh-key-env`. It is also exported under `ssh-key-env` when that is set, for the rehearsal target when it is an ssh node. Never the apply key |
 | `allow-downgrade` | no | `false` | as for the check action: `true` passes `--allow-downgrade` to `--rehearse`, so a downgrade is rehearsed before its apply |
-| `repo-dir`, `targets-repository`, `targets-ref`, `targets-dir` | no | as for the check | the project repo root and where the targets are read from |
+| `targets-repository` | yes | | as for the check |
+| `repo-dir`, `targets-ref`, `targets-dir` | no | as for the check | the project repo root and where the targets are read from |
 | `project-ref` | no | empty | as for the check action: the 40 lowercase hex commit of the project repo to deploy, or empty |
 | `ssl-verify` | no | `true` | verify `env`'s gateway TLS certificate |
 | `verify-attestation` | no | `false` | as for the check action |
@@ -7396,6 +7410,7 @@ only `deploy/` into `.ign/deploy` of the project repo, so the record lands where
           rehearsal-profile: rehearsal
           rehearsal-url: https://rehearsal.example.com:8043
           rehearsal-token: ${{ secrets.IGN_REHEARSAL_TOKEN }}
+          targets-repository: my-org/gateway-targets
           targets-ref: ${{ needs.check-prod.outputs.targets_sha }}
           targets-token: ${{ secrets.IGN_TARGETS_TOKEN }}
 
@@ -7442,14 +7457,15 @@ Inputs of the `deploy-projects-rollback` action:
 | Input | Required | Default | Meaning |
 |-------|----------|---------|---------|
 | `env`, `ign-version`, `master-profile`, `master-url` | yes | | as for the apply action; `env` is the environment the apply ran on |
-| `release` | yes | | the release tag of the run being undone, for example `github.ref_name`. It is only checked out; it is not given to `ign` |
+| `release` | yes | | the release tag of the run being undone, for example `github.ref_name`. Without `project-ref` it is checked out; with `project-ref` that commit is checked out instead and `release` only names the run in the log and the summary. It is never given to `ign` |
 | `run-id` | yes | | the `ign` run id of the apply to undo (`YYYYMMDDTHHMMSSZ-` and six lowercase hex characters, for example `20261015T142233Z-a1b2c3`): the apply action's `run_id` output, or the run id a `deploy_journal_present` refusal names. The host keeps the pre-image of the latest tag-owning run of the project only, so any other id is `deploy_run_invalid`. A value of another shape fails the action before anything is checked out |
 | `master-token` | yes | | the write-capable gateway token: the environment's `IGN_MASTER_TOKEN` |
 | `backup-profile`, `backup-url`, `backup-token` | for a pair target | empty | as for the apply action. An undo always owns tags, so on a target that declares `nodes.backup` the action fails before `ign` runs, with nothing undone, unless all three are given |
 | `targets-token` | yes | | `IGN_TARGETS_TOKEN` |
 | `targets-sha` | yes | | the commit of `targets-repository` the apply read: the check job's `targets_sha` output (40 lowercase hex). The action reads the targets at exactly this commit and stops if the checkout is anywhere else |
 | `ssh-key`, `ssh-key-env` | no | empty | as for the apply action |
-| `repo-dir`, `targets-repository`, `targets-dir` | no | as for the apply | the project repo root and where the targets are read from |
+| `targets-repository` | yes | | as for the apply |
+| `repo-dir`, `targets-dir` | no | as for the apply | the project repo root and where the targets are read from |
 | `project-ref` | no | empty | as for the check action: the 40 lowercase hex commit of the project repo to deploy. Set, the project checkout is exactly that commit; empty keeps `refs/tags/<release>` |
 | `ssl-verify` | no | `true` | verify gateway TLS certificates |
 | `verify-attestation` | no | `false` | as for the check action |
@@ -7520,6 +7536,7 @@ job, when the undo itself was verified.
           run-id: ${{ needs.apply-prod.outputs.run_id }}
           master-profile: prod
           master-url: https://gateway.example.com:8043
+          targets-repository: my-org/gateway-targets
           targets-sha: ${{ needs.check-prod.outputs.targets_sha }}
           master-token: ${{ secrets.IGN_MASTER_TOKEN }}
           targets-token: ${{ secrets.IGN_TARGETS_TOKEN }}
@@ -7537,7 +7554,8 @@ Inputs of the `deploy-projects.yml` workflow (same-organization form):
 | `backup-profile`, `backup-url` | for a pair target | empty | profile name and gateway URL of the backup, passed to the apply with the `IGN_BACKUP_TOKEN` secret, as for the apply action; the apply job fails first when `backup-profile` is set and that secret is empty |
 | `runs-on` | no | `'["self-hosted"]'` | a JSON list of runner labels; include a label only the deploy runner carries, for example `'["self-hosted", "windows", "ign-deploy-dev"]'` |
 | `repo-dir` | no | `.` | the project repo root, relative to the project checkout |
-| `targets-repository`, `targets-ref`, `targets-dir` | no | see above | where the targets are read from |
+| `targets-repository` | yes | | `owner/name` of the repository that holds `targets/<env>.yaml` and the `known_hosts` files; there is no default |
+| `targets-ref`, `targets-dir` | no | see above | where in it the targets are read from |
 | `designers-timeout` | no | `600` | seconds to wait for open Designer sessions, 1 to 86400 |
 | `ssl-verify` | no | `true` | verify gateway TLS certificates |
 | `ssh-key-env` | no | empty | the env var NAME that the target's `nodes.*.ssh.key_env` names, for example `DEPLOY_SSH_KEY`; it receives `IGN_CHECK_SSH_KEY` in the check and `IGN_SSH_KEY` in the apply. It must not be `PATH`, `HOME`, `BASH_ENV`, `ENV`, `IFS`, `SHELLOPTS`, `PS4`, `CDPATH`, or a name starting with `GITHUB_`, `RUNNER_`, `ACTIONS_`, `IGNITION_`, `IGN_`, `LD_` or `DYLD_` |

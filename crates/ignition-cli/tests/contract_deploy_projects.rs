@@ -5525,6 +5525,289 @@ fn apply_action_names_the_interrupted_run() {
     }
 }
 
+/// The four deploy-projects actions, as `(path, text)`.
+fn all_project_actions() -> [(&'static str, String); 4] {
+    [
+        (CHECK_ACTION, repo_file(CHECK_ACTION)),
+        (APPLY_ACTION, repo_file(APPLY_ACTION)),
+        (REHEARSE_ACTION, repo_file(REHEARSE_ACTION)),
+        (ROLLBACK_ACTION, repo_file(ROLLBACK_ACTION)),
+    ]
+}
+
+/// Whether a `uses:` line names its action by a full 40 lowercase hex commit
+/// with the release it is in as a `# vX.Y.Z` comment.
+fn uses_is_pinned(line: &str) -> bool {
+    let Some(rest) = line.trim().trim_start_matches("- ").strip_prefix("uses: ") else {
+        return false;
+    };
+    let Some((name, rest)) = rest.split_once('@') else {
+        return false;
+    };
+    let Some((sha, version)) = rest.split_once(" # v") else {
+        return false;
+    };
+    let parts: Vec<&str> = version.split('.').collect();
+    name.split('/').count() == 2
+        && sha.len() == 40
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// M1: every `uses:` of the four actions names its action by a full 40 hex
+/// commit, with the release it is in as a `# vX.Y.Z` comment; a tag or a
+/// branch, which can be moved under the pipeline, is refused.
+#[test]
+fn actions_pin_every_uses_by_commit() {
+    assert!(uses_is_pinned(
+        "      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
+    ));
+    for bad in [
+        "      uses: actions/checkout@v7",
+        "      uses: actions/checkout@main",
+        "      uses: actions/checkout@3d3c42e # v7.0.1",
+        "      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7",
+        "      uses: actions/checkout@3D3C42E5AAC5BA805825DA76410C181273BA90B1 # v7.0.1",
+    ] {
+        assert!(!uses_is_pinned(bad), "{bad}");
+    }
+    for (path, text) in all_project_actions() {
+        let uses: Vec<&str> = text
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start().trim_start_matches("- ");
+                t.starts_with("uses:")
+            })
+            .collect();
+        assert!(!uses.is_empty(), "{path}: no uses: found");
+        for line in uses {
+            assert!(uses_is_pinned(line), "{path}: not pinned by commit: {line}");
+        }
+    }
+}
+
+/// T2: `targets-repository` has no default in any action or in the reusable
+/// workflow: the caller names the repository that holds its targets.
+#[test]
+fn targets_repository_is_required_everywhere() {
+    for (path, text) in all_project_actions() {
+        assert_eq!(
+            input_contract(&text, "targets-repository"),
+            ["required: true"],
+            "{path}"
+        );
+    }
+    let workflow = repo_file(".github/workflows/deploy-projects.yml");
+    let at = workflow
+        .find("\n      targets-repository:\n")
+        .expect("the workflow input");
+    let block: Vec<&str> = workflow[at + 1..]
+        .lines()
+        .skip(1)
+        .take_while(|l| l.starts_with("        "))
+        .collect();
+    assert!(
+        block.iter().any(|l| l.trim() == "required: true"),
+        "{block:?}"
+    );
+    assert!(
+        !block.iter().any(|l| l.trim().starts_with("default:")),
+        "{block:?}"
+    );
+    let readme = repo_file("README.md");
+    for row in [
+        "| `targets-repository`, `targets-ref`, `targets-dir` | no |",
+        "| `repo-dir`, `targets-repository`, `targets-dir` | no |",
+        "| `repo-dir`, `targets-repository`, `targets-ref`, `targets-dir` | no |",
+    ] {
+        assert!(
+            !readme.contains(row),
+            "the README still calls it optional: {row}"
+        );
+    }
+    assert!(readme.contains("| `targets-repository` | yes | |"));
+}
+
+/// T2: a value in a summary table cell is a code span whose `|` is escaped,
+/// so a gateway string cannot add a cell; outside a table `code()` keeps `|`
+/// as it is, where an escape would be printed.
+#[cfg(unix)]
+#[test]
+fn table_cells_escape_the_pipe_and_code_spans_do_not() {
+    let cells = shared_block(&repo_file(APPLY_ACTION), "summary-cells");
+    for (path, text) in all_project_actions() {
+        assert_eq!(shared_block(&text, "summary-cells"), cells, "{path}");
+        assert!(
+            text.contains("lines.push('| ' + k + ' | ' + (str(v) === '' ? '' : cell(v)) + ' |');"),
+            "{path}: the facts table uses cell()"
+        );
+        let code_at = text
+            .find("const code = (v) =>")
+            .unwrap_or_else(|| panic!("{path}: code()"));
+        let code_line = text[code_at..].lines().next().unwrap_or_default();
+        let js = format!(
+            "const str = (v) => (v === undefined || v === null ? '' : String(v));\n{code_line}\n{cells}\n\
+             console.log(JSON.stringify([code('a|b`c'), cell('a|b`c'), flatLine('a\\n## b\\r\\n- c')]));"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&js)
+            .output()
+            .expect("node");
+        let v: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("{path}: {}", String::from_utf8_lossy(&out.stderr)));
+        assert_eq!(v, json!(["`a|b'c`", "`a\\|b'c`", "a ## b - c"]), "{path}");
+    }
+}
+
+/// T3: ign's warnings land in the summary flattened to one line inside a code
+/// span, so gateway text cannot form markdown; the rollback action's recovery
+/// fence starts on a line of its own; the fallback artifact names keep the
+/// suffix.
+#[test]
+fn summaries_flatten_warnings_and_fence_on_their_own_line() {
+    for (path, text) in all_project_actions() {
+        assert!(
+            !text.contains("lines.push('- ' + str(w)"),
+            "{path}: a raw warning"
+        );
+        assert!(
+            text.contains("lines.push('- ' + code(flatLine(w)));"),
+            "{path}: the warning list"
+        );
+    }
+    let rollback = repo_file(ROLLBACK_ACTION);
+    assert!(
+        !rollback.contains("'Recovery: ' + fence("),
+        "a fence mid-line"
+    );
+    assert!(
+        rollback.contains("lines.push('Recovery:', '', fence(r.recovery), '');"),
+        "the recovery fence"
+    );
+    for (path, prefix) in [
+        (ROLLBACK_ACTION, "ign-rollback-"),
+        (APPLY_ACTION, "ign-deploy-projects-"),
+    ] {
+        let text = repo_file(path);
+        let line = text
+            .lines()
+            .find(|l| {
+                l.trim_start()
+                    .starts_with("IGN_ARTIFACT: ${{ steps.artifact.outputs.name ||")
+            })
+            .unwrap_or_else(|| panic!("{path}: the fallback name"));
+        assert!(
+            line.contains(&format!("format('{prefix}{{0}}{{1}}-{{2}}-{{3}}'"))
+                && line.contains(
+                    "inputs.artifact-suffix != '' && format('-{0}', inputs.artifact-suffix) || ''"
+                ),
+            "{path}: {line}"
+        );
+    }
+}
+
+/// T1: the apply action's symlink guard on the rehearsal artifact fails
+/// closed: a relative path that starts with `-` is read as `./-...`, not as a
+/// find expression (BSD find takes no `--`), and a find that fails stops the
+/// job.
+#[cfg(unix)]
+#[test]
+fn apply_action_symlink_guard_fails_closed() {
+    let text = repo_file(APPLY_ACTION);
+    let run = run_block(step_named(&steps_of(&text), "Run ign deploy projects")).expect("a script");
+    let from = run
+        .find("art_src=\"$IGN_REHEARSAL_ARTIFACT\"")
+        .expect("the copy branch");
+    let to = run[from..]
+        .find("ign_dir=\"$repo/.ign\"")
+        .expect("the guard ends before the copy")
+        + from;
+    let guard: String = run[from..to]
+        .lines()
+        .map(|l| l.trim_start())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(guard.contains("-*) art_src=\"./$art_src\" ;;"), "{guard}");
+    assert!(
+        guard.contains("if ! odd=\"$(find \"$art_src/deploy\" ! -type d ! -type f -print)\"; then"),
+        "{guard}"
+    );
+    let script = format!(
+        "set -uo pipefail\nfail() {{ echo \"::error::$*\"; exit 1; }}\nRUNNER_OS=Linux\n{guard}\necho passed\n"
+    );
+    let run_guard = |dir: &Path| {
+        std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .current_dir(dir)
+            .env("IGN_REHEARSAL_ARTIFACT", "-art")
+            .env("IGN_REHEARSAL_ID", "20261015T142233Z-a1b2c3")
+            .output()
+            .expect("bash")
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rehearsals = dir.path().join("-art/deploy/gw/rehearsals");
+    std::fs::create_dir_all(&rehearsals).expect("mkdir");
+    std::fs::write(rehearsals.join("20261015T142233Z-a1b2c3.json"), "{}").expect("record");
+    let out = run_guard(dir.path());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("passed"),
+        "a clean tree passes: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let link = dir.path().join("-art/deploy/gw/link");
+    std::os::unix::fs::symlink("/etc", &link).expect("symlink");
+    let out = run_guard(dir.path());
+    assert!(
+        !out.status.success(),
+        "a symlink below a dash-leading path is refused"
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("symlink"));
+    std::fs::remove_file(&link).expect("rm");
+    // an unreadable directory makes find fail: the guard stops the job
+    use std::os::unix::fs::PermissionsExt;
+    let locked = dir.path().join("-art/deploy/gw/locked");
+    std::fs::create_dir_all(locked.join("x")).expect("mkdir");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    let out = run_guard(dir.path());
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("chmod back");
+    assert!(!out.status.success(), "a failed find is refused");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("could not list"));
+}
+
+/// T3b: the rollback action's `release` input says what it is when
+/// `project-ref` is set; no verify-project step repeats the first step's
+/// 40-hex check; and the README says that a non-tag caller of
+/// `deploy-projects.yml` deploys the commit that triggered it.
+#[test]
+fn rollback_release_and_project_ref_docs_are_current() {
+    let rollback = repo_file(ROLLBACK_ACTION);
+    let block = action_input_block(&rollback, "release");
+    assert!(block.contains("project-ref"), "{block}");
+    assert!(!rollback.contains("'release checked out'"));
+    for (path, text) in all_project_actions() {
+        let step = step_named(&steps_of(&text), "Verify project commit").to_string();
+        assert!(
+            !step.contains("{40}"),
+            "{path}: a second 40-hex check: {step}"
+        );
+    }
+    let readme = repo_file("README.md");
+    assert!(
+        readme.contains("has no `project-ref` input")
+            && readme.contains("deploys the commit that triggered it"),
+        "the README note on the reusable workflow"
+    );
+}
+
 /// I5: the check, rehearse and apply actions take `allow-downgrade`, exactly
 /// `true` or `false` and `false` by default, and pass `--allow-downgrade` to
 /// ign only for `true`; anything else stops the job before ign runs. The
@@ -5972,7 +6255,7 @@ fn rehearse_action_uploads_only_the_record_and_run_files() {
     let upload = step_named(&steps, "Upload rehearsal record");
     for line in [
         "if: always()",
-        "uses: actions/upload-artifact@v7",
+        "uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2",
         "name: ${{ steps.artifact.outputs.name }}",
         "path: ${{ runner.temp }}/ign-artifacts",
     ] {
@@ -6099,7 +6382,9 @@ fn rehearse_action_fails_red_with_the_step() {
     assert!(report.contains("id: report"), "{report}");
     assert!(report.contains("if: always()"), "{report}");
     assert!(
-        report.contains("uses: actions/github-script@v9"),
+        report.contains(
+            "uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0"
+        ),
         "{report}"
     );
     for line in [
@@ -6224,7 +6509,6 @@ fn rehearse_artifact_is_what_the_apply_action_reads() {
         stage.contains("\"$art/rehearsal-run/$f\""),
         "the run directory's files go to rehearsal-run/"
     );
-    assert_ne!("rehearsal-run", top, "the run files are outside deploy/");
 
     // The apply side looks it up there and copies deploy/ only.
     let apply_steps = steps_of(&apply);
@@ -6548,7 +6832,7 @@ fn rollback_action_copies_the_apply_actions_blocks_and_checks_inputs_first() {
     // keeps no credential; the targets are read at the commit the apply read.
     let project = step_named(&steps, "Checkout project");
     for line in [
-        "uses: actions/checkout@v7",
+        "uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
         "ref: ${{ inputs.project-ref || format('refs/tags/{0}', inputs.release) }}",
         "path: project",
         "fetch-depth: 0",
@@ -6559,7 +6843,7 @@ fn rollback_action_copies_the_apply_actions_blocks_and_checks_inputs_first() {
     }
     let targets = step_named(&steps, "Checkout targets");
     for line in [
-        "uses: actions/checkout@v7",
+        "uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
         "repository: ${{ inputs.targets-repository }}",
         "ref: ${{ inputs.targets-sha }}",
         "token: ${{ inputs.targets-token }}",
@@ -6723,7 +7007,7 @@ fn rollback_action_uploads_only_the_run_files_and_envelopes() {
     // the report step can fail the job.
     let upload = step_named(&steps, "Upload rollback records");
     for line in [
-        "uses: actions/upload-artifact@v7",
+        "uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2",
         "name: ${{ steps.artifact.outputs.name }}",
         "path: ${{ runner.temp }}/ign-artifacts",
     ] {
@@ -6823,7 +7107,9 @@ fn rollback_action_names_a_person_on_failure() {
     assert!(report.contains("id: report"), "{report}");
     assert!(report.contains("if: always()"), "{report}");
     assert!(
-        report.contains("uses: actions/github-script@v9"),
+        report.contains(
+            "uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0"
+        ),
         "{report}"
     );
     for line in [
@@ -7092,7 +7378,9 @@ fn actions_pin_the_project_checkout_to_project_ref() {
         // of the action (check, rehearse, apply) or the release tag (rollback).
         let project = step_named(&steps, "Checkout project");
         assert!(
-            project.contains("uses: actions/checkout@v7") && project.contains("path: project"),
+            project.contains(
+                "uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1"
+            ) && project.contains("path: project"),
             "{path}: {project}"
         );
         let refs: Vec<&str> = project
@@ -7130,8 +7418,9 @@ fn actions_pin_the_project_checkout_to_project_ref() {
             !verify_run.contains("${{"),
             "{path}: an expression inside the verify run:"
         );
+        // T3b: the first step refuses a project-ref that is not 40 hex, so
+        // the verify step only compares.
         for needle in [
-            "[[ \"$want\" =~ ^[0-9a-f]{40}$ ]]",
             "have=\"$(git -C project rev-parse HEAD)\"",
             "[ \"$have\" != \"$want\" ]",
             "exit 1",

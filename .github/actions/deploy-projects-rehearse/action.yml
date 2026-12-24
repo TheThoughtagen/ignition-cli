@@ -67,8 +67,7 @@ inputs:
     default: ''
   targets-repository:
     description: Repository holding targets/<env>.yaml, targets/<rehearsal-env>.yaml and the known_hosts files, as owner/name.
-    required: false
-    default: WhiskeyHouse/whk-onprem-infra-iac
+    required: true
   targets-ref:
     description: Branch, tag or commit of targets-repository to read. Give the commit the check action reported as targets_sha, so the rehearsal reads the targets the apply will.
     required: false
@@ -212,7 +211,7 @@ runs:
         # <<< body:targets-args
 
     - name: Checkout project
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       env:
         GIT_CONFIG_COUNT: '1'
         GIT_CONFIG_KEY_0: core.autocrlf
@@ -234,11 +233,8 @@ runs:
       run: |
         # >>> body:verify-project-sha
         set -euo pipefail
+        # The first step refused a project-ref that is not 40 lowercase hex.
         want="$IGN_PROJECT_REF"
-        if ! [[ "$want" =~ ^[0-9a-f]{40}$ ]]; then
-          echo "::error::project-ref is not a 40 lowercase hex commit"
-          exit 1
-        fi
         have="$(git -C project rev-parse HEAD)"
         if [ "$have" != "$want" ]; then
           echo "::error::the project checkout is at $have, not the project-ref commit ($want)"
@@ -248,7 +244,7 @@ runs:
         # <<< body:verify-project-sha
 
     - name: Checkout targets
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       env:
         GIT_CONFIG_COUNT: '1'
         GIT_CONFIG_KEY_0: core.autocrlf
@@ -748,7 +744,7 @@ runs:
 
     - name: Upload rehearsal record
       if: always() && steps.stage.outcome == 'success'
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: ${{ steps.artifact.outputs.name }}
         path: ${{ runner.temp }}/ign-artifacts
@@ -757,7 +753,7 @@ runs:
     - name: Report rehearsal
       id: report
       if: always()
-      uses: actions/github-script@v9
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
       env:
         IGN_STATE_NONCE: ${{ steps.state.outputs.nonce }}
         IGN_RUN_OUTCOME: ${{ steps.run.outcome }}
@@ -781,6 +777,15 @@ runs:
           const str = (v) => (v === undefined || v === null ? '' : String(v));
           const code = (v) => '`' + str(v).replace(/`/g, "'") + '`';
           const fence = (text) => ['```text', str(text).replace(/```/g, "'''"), '```'].join('\n');
+          // >>> shared:summary-cells
+          // A value in a table cell: a code span whose | is escaped, so the value cannot
+          // add a cell (GitHub renders \| in a code span inside a table as |). Outside a
+          // table code() keeps | as it is, where an escape would be printed.
+          const cell = (v) => code(v).replace(/\|/g, '\\|');
+          // One line of gateway text for a list item: control and line-break characters
+          // become a space, so the text cannot start a markdown block of its own.
+          const flatLine = (v) => str(v).replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g, ' ').replace(/ {2,}/g, ' ').trim();
+          // <<< shared:summary-cells
           const parseEnvelope = (text) => {
             const t = str(text).trim();
             if (!t) return null;
@@ -897,7 +902,7 @@ runs:
             ];
             lines.push('| fact | value |', '| --- | --- |');
             for (const [k, v] of facts) {
-              lines.push('| ' + k + ' | ' + (str(v) === '' ? '' : code(v)) + ' |');
+              lines.push('| ' + k + ' | ' + (str(v) === '' ? '' : cell(v)) + ' |');
             }
             lines.push('');
             if (red) {
@@ -921,7 +926,7 @@ runs:
             const warnings = list(d.warnings);
             if (warnings.length > 0) {
               lines.push('Warnings:', '');
-              for (const w of warnings) lines.push('- ' + str(w).replace(/\r?\n/g, ' '));
+              for (const w of warnings) lines.push('- ' + code(flatLine(w)));
               lines.push('');
             }
           } else if (details.length > 0) {

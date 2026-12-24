@@ -33,7 +33,7 @@ name: ign deploy projects (reusable)
 # Neither job falls back to the other's secrets.
 #
 # The reviewed targets/<env>.yaml and known_hosts files are read from a second
-# repository (default WhiskeyHouse/whk-onprem-infra-iac) checked out read-only
+# repository (the required targets-repository input) checked out read-only
 # with the IGN_TARGETS_TOKEN secret; the token is never printed and the
 # checkout keeps no credentials.
 #
@@ -86,9 +86,9 @@ on:
         type: string
         default: .
       targets-repository:
-        description: Repository holding targets/<env>.yaml and the known_hosts files, as owner/name.
+        description: Repository holding targets/<env>.yaml and the known_hosts files, as owner/name. Required; there is no default.
         type: string
-        default: WhiskeyHouse/whk-onprem-infra-iac
+        required: true
       targets-ref:
         description: Branch, tag or commit of targets-repository to read. The check job resolves it to a commit and the apply job reads exactly that commit, so a moving branch cannot change the target between the check and the approval.
         type: string
