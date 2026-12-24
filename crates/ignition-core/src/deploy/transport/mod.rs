@@ -294,6 +294,9 @@ enum NodeAccess {
         data_dir: String,
         /// A Windows OpenSSH host.
         windows: bool,
+        /// Where the records are for a read login (`ssh.read`, I3), as sftp
+        /// spells it; `None` for the main login (its own home).
+        records_home: Option<String>,
     },
 }
 
@@ -349,6 +352,24 @@ fn node_access(
                     format!("{label}.ssh.data_dir: {why}"),
                 )
             })?;
+            let records_home = match &ssh.records_home {
+                None => None,
+                Some(home) => Some(
+                    if windows {
+                        sftp::windows_sftp_root(home)
+                    } else {
+                        sftp::posix_root(home)
+                    }
+                    .map_err(|why| {
+                        CoreError::deploy_tree_invalid(
+                            target_file,
+                            None,
+                            None,
+                            format!("{label}.ssh.read.home: {why}"),
+                        )
+                    })?,
+                ),
+            };
             let shell = remote::RemoteShell::from_ssh(
                 repo,
                 target_file,
@@ -360,6 +381,7 @@ fn node_access(
                 shell: Box::new(shell),
                 data_dir,
                 windows,
+                records_home,
             })
         }
         (None, None) => Err(CoreError::deploy_tree_invalid(
@@ -377,12 +399,14 @@ fn sftp_transport(
     data_dir: String,
     label: &str,
     windows: bool,
+    records_home: Option<String>,
 ) -> sftp::SftpTransport {
     if windows {
         sftp::SftpTransport::new_windows(shell, data_dir, label)
     } else {
         sftp::SftpTransport::new(shell, data_dir, label)
     }
+    .with_records_home(records_home)
 }
 
 /// The reader for `node`, from its target block.
@@ -403,7 +427,14 @@ pub fn for_node(
             shell,
             data_dir,
             windows,
-        } => Box::new(sftp_transport(*shell, data_dir, label, windows)),
+            records_home,
+        } => Box::new(sftp_transport(
+            *shell,
+            data_dir,
+            label,
+            windows,
+            records_home,
+        )),
     })
 }
 
@@ -532,8 +563,9 @@ pub fn mirror_for_node(
             shell,
             data_dir,
             windows,
+            records_home,
         } => Box::new(
-            sftp_transport(*shell, data_dir, label, windows)
+            sftp_transport(*shell, data_dir, label, windows, records_home)
                 .with_mirror(mode, staging)
                 .map_err(|why| invalid(format!("{label}: {why}")))?,
         ),
@@ -592,8 +624,9 @@ fn apply_host_kind(
             shell,
             data_dir,
             windows,
+            records_home,
         } => ApplyHostKind::Sftp(Box::new(
-            sftp_transport(*shell, data_dir, label, windows)
+            sftp_transport(*shell, data_dir, label, windows, records_home)
                 .with_apply(gateway, mode)
                 .map_err(|why| format!("{label}: {why}"))?,
         )),
@@ -654,8 +687,9 @@ pub async fn default_staging_mode(
             shell,
             data_dir,
             windows,
+            records_home,
         } => {
-            sftp_transport(*shell, data_dir, label, windows)
+            sftp_transport(*shell, data_dir, label, windows, records_home)
                 .default_staging(gateway, mode, run_id)
                 .await?
         }
@@ -1083,6 +1117,8 @@ mod tests {
                 known_hosts: "ssh/prod.known_hosts".to_string(),
                 connect_timeout_s: None,
                 op_timeout_s: None,
+                read: None,
+                records_home: None,
             }),
             local: None,
             gateway_name: None,
@@ -1098,6 +1134,59 @@ mod tests {
         )
         .expect("known_hosts");
         repo
+    }
+
+    /// I3: the read view of a node (`NodeTarget::for_reading`) logs in as the
+    /// read login and reads records below the deploy account's home, spelled
+    /// as sftp spells it; the node as parsed keeps the main login.
+    #[test]
+    fn node_access_of_the_read_view_logs_in_as_the_read_login() {
+        let repo = repo();
+        for (os, data_dir, home, want) in [
+            (
+                TargetOs::Linux,
+                "/opt/ignition/data",
+                "/home/deploy/",
+                "/home/deploy",
+            ),
+            (
+                TargetOs::Windows,
+                "C:\\Ignition\\data",
+                "C:\\Users\\deploy",
+                "/C:/Users/deploy",
+            ),
+        ] {
+            let mut node = ssh_node(os, data_dir);
+            if let Some(ssh) = node.ssh.as_mut() {
+                ssh.read = Some(crate::deploy::target::ReadLogin {
+                    user: "reader".to_string(),
+                    key_file: None,
+                    key_env: None,
+                    home: home.to_string(),
+                });
+            }
+            let access = |node: &NodeTarget| match node_access(
+                repo.path(),
+                "targets/prod.yaml",
+                "nodes.master",
+                node,
+            )
+            .expect("access")
+            {
+                NodeAccess::Ssh {
+                    shell,
+                    records_home,
+                    ..
+                } => (format!("{shell:?}"), records_home),
+                NodeAccess::Local(_) => panic!("an ssh node"),
+            };
+            let (shell, records) = access(&node.for_reading());
+            assert!(shell.contains("user: \"reader\""), "{os:?}: {shell}");
+            assert_eq!(records.as_deref(), Some(want), "{os:?}");
+            let (shell, records) = access(&node);
+            assert!(shell.contains("user: \"svc\""), "{os:?}: {shell}");
+            assert_eq!(records, None, "{os:?}");
+        }
     }
 
     /// A Linux ssh node and a `local` node get their hosts; names a run may not

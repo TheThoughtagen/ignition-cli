@@ -2557,6 +2557,7 @@ followed.
 | `exclude_tag_providers` | optional list of tag provider directory names that are gateway-owned (for example `MQTT Engine`), for this environment. Unioned with the manifest's list and the built-in `System` default. It lives in the target too so that a bootstrap `deploy pull`, which has no manifest yet, skips them; see [Excluded tag providers](#excluded-tag-providers) |
 | `nodes.master`, `nodes.backup` | `master` required, `backup` optional; each has `profile` (an `ign` profile NAME, never a secret) and an optional `ssh` block. The two nodes are two gateways: `nodes.backup.profile` equal to `nodes.master.profile`, the same `local.data_dir` on both, or the same `ssh` host, port and `data_dir` on both is refused with `deploy_tree_invalid` (exit 2) when the target is read, before any gateway or host is contacted (otherwise `deploy verify --node backup` would read the master as the backup). Two different profiles that point at one URL are not detected |
 | `nodes.*.ssh` | `host`, `port`, `user`, `key_file` or `key_env` (a file path or an env var NAME, never both and never a key), `os` (`windows` or `linux`), `data_dir`, `known_hosts`, `connect_timeout_s`, `op_timeout_s` |
+| `nodes.*.ssh.read` | optional: a second login for the read-only paths, `{ user, key_file \| key_env, home }`. `user` follows the rules of `ssh.user`; `key_file` and `key_env` are as in `ssh`, never both, neither means agent auth; `home` is required, the deploy account's home directory on the host as an absolute path of the node's `os` (for example `C:\Users\deploy` or `/home/deploy`), where ign's ledger and release, tag and run records are. Unknown keys are refused. `deploy projects --check`, `--check --rollback-run` and the `--env` reads of `--rehearse` log in as this user and read the records below `home`; their scratch files stay in the read account's own home. Every writing path logs in as `ssh.user`. Without it every path logs in as `ssh.user`. The read account needs read access to the gateway's data directory and to `home/ign-deploy`; ign grants nothing |
 | `nodes.*.ssh.known_hosts` | required: a repo-relative path (no leading `/`, no `..`, no backslash) to the reviewed `known_hosts` file that pins the host key. `ign` copies it into a private temp directory and gives ssh that copy with `StrictHostKeyChecking=yes`; the runner's own `~/.ssh/known_hosts` is never read |
 | `nodes.*.ssh.connect_timeout_s` | optional, `1`..`120`, default `10`: ssh `ConnectTimeout` in seconds |
 | `nodes.*.ssh.op_timeout_s` | optional, `1`..`3600`, default `1050`: one ssh or sftp call may run this long before it is killed (`transport_failed`). The default is three times the larger p95 of a measured read and commit of a 152-file tree over the internet to a Windows host (348 s), rounded up to 30 s; a tree ten times that size needs a larger value and is not covered by the default |
@@ -3533,6 +3534,13 @@ deleted when the call set ends. The key never appears in an argument, an
 error, the JSON envelope or a log line; an unset or empty variable is exit 4
 `transport_failed` naming the variable. With neither `key_file` nor `key_env`
 the SSH agent is used.
+
+A node's optional `ssh.read` block is a second login with its own `user` and
+key, handled the same way. The read-only paths of `deploy projects` (`--check`,
+`--check --rollback-run`, and the reads of `--env` in `--rehearse`) use it for
+every ssh and sftp connection; an apply and a `--rollback-run` undo use the
+main login. Its `home` names the deploy account's home, where the read login
+reads the ledger and records the deploy account wrote.
 
 #### Windows OpenSSH hosts
 
@@ -4587,7 +4595,10 @@ does not apply to it.
 [--targets DIR]` deploys **one Ignition project from its own
 repo**, and with `--check` reports what that would do. The Commands row has
 the flag summary. `--check` sends GET requests only, creates no `.ign/`
-directory and writes nothing on the gateway or the host. Without `--check` the
+directory and writes nothing on the gateway or the host. On an ssh node whose
+target declares `ssh.read`, `--check` (with or without `--rollback-run`) and
+the reads of `--env` in `--rehearse` log in with that read login; the apply
+and the undo of `--rollback-run` log in as `ssh.user`. Without `--check` the
 verb is a guarded write ([Deploying](#deploying-a-project)). The verb is
 **not in the MCP catalog**, `--check` included.
 
@@ -7227,7 +7238,7 @@ Inputs of the `deploy-projects-check` action:
 | `targets-token` | yes | | `IGN_TARGETS_TOKEN` |
 | `git-token` | no | empty | a token with read access to the project repo's remote over https, for `ign`'s own git reads (`IGNITION_GIT_TOKEN` in the `ign` step's environment). Empty for an ssh remote. The project checkout is always `fetch-depth: 0` |
 | `check-ssh-key` | no | empty | the check's ssh private key text (`IGN_CHECK_SSH_KEY`); never the apply key |
-| `ssh-key-env` | no | empty | the env var NAME that the target's `nodes.*.ssh.key_env` names, for example `DEPLOY_SSH_KEY`; it receives `check-ssh-key`. It must not be `PATH`, `HOME`, `BASH_ENV`, `ENV`, `IFS`, `SHELLOPTS`, `PS4`, `CDPATH`, or a name starting with `GITHUB_`, `RUNNER_`, `ACTIONS_`, `IGNITION_`, `IGN_`, `LD_` or `DYLD_` |
+| `ssh-key-env` | no | empty | the env var NAME that the target's `nodes.*.ssh.key_env` names, for example `DEPLOY_SSH_KEY`; it receives `check-ssh-key`. When `targets/<env>.yaml` declares `nodes.*.ssh.read` with a `key_env`, the key is exported under that name instead (every read login must name the same one, or the job stops), and the same refusal rules apply to it. It must not be `PATH`, `HOME`, `BASH_ENV`, `ENV`, `IFS`, `SHELLOPTS`, `PS4`, `CDPATH`, or a name starting with `GITHUB_`, `RUNNER_`, `ACTIONS_`, `IGNITION_`, `IGN_`, `LD_` or `DYLD_` |
 | `repo-dir` | no | `.` | the project repo root, relative to the project checkout |
 | `project-ref` | no | empty | the commit of the project repo to deploy: exactly 40 lowercase hex characters (see **The project commit** above). The project checkout is exactly that commit and the action stops if it lands anywhere else. Empty checks out the ref the workflow ran on |
 | `targets-repository`, `targets-ref`, `targets-dir` | no | see above | where the targets are read from |
@@ -7298,7 +7309,7 @@ Inputs of the `deploy-projects-rehearse` action:
 | `artifact-suffix` | no | empty | a discriminator for the artifact name, as for the apply action. Set a different one for each rehearsal of the same `env` in one workflow run |
 | `targets-token` | yes | | `IGN_TARGETS_TOKEN` |
 | `git-token` | no | empty | as for the check action |
-| `check-ssh-key`, `ssh-key-env` | no | empty | as for the check action; the key also serves the rehearsal target when it is an ssh node. Never the apply key |
+| `check-ssh-key`, `ssh-key-env` | no | empty | as for the check action: the key is exported under the read login's `key_env` of `targets/<env>.yaml` when it declares one, else under `ssh-key-env`. It is also exported under `ssh-key-env` when that is set, for the rehearsal target when it is an ssh node. Never the apply key |
 | `repo-dir`, `targets-repository`, `targets-ref`, `targets-dir` | no | as for the check | the project repo root and where the targets are read from |
 | `project-ref` | no | empty | as for the check action: the 40 lowercase hex commit of the project repo to deploy, or empty |
 | `ssl-verify` | no | `true` | verify `env`'s gateway TLS certificate |

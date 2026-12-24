@@ -1124,6 +1124,89 @@ async fn projects_check_no_host_access_refuses() {
     assert!(methods(&server).await.is_empty());
 }
 
+/// I3: a target whose ssh node declares a read login. Neither key variable is
+/// set, so building the host fails before any contact and the refusal names
+/// the variable of the login that path chose.
+fn put_read_login_target(fx: &Fixture) {
+    put(
+        &fx.targets,
+        "ssh/dev.known_hosts",
+        b"gw.example.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPinnedPinnedPinnedPinnedPinnedPinnedPinned\n",
+    );
+    put(
+        &fx.targets,
+        "targets/dev.yaml",
+        b"schema_version: 1\ngateway: capgw\nmode: dev\nnodes:\n  master:\n    profile: dev\n    ssh:\n      host: gw.example.test\n      user: deploy\n      key_env: IGN_TEST_MAIN_LOGIN_KEY\n      os: linux\n      data_dir: /opt/ignition/data\n      known_hosts: ssh/dev.known_hosts\n      read:\n        user: reader\n        key_env: IGN_TEST_READ_LOGIN_KEY\n        home: /home/deploy\n",
+    );
+    put(
+        &fx.targets,
+        "targets/rig.yaml",
+        b"schema_version: 1\ngateway: riggw\nmode: dev\nrehearsal: true\nnodes:\n  master:\n    profile: rig\n    gateway_name: rig\n    local:\n      data_dir: /nonexistent\n",
+    );
+}
+
+/// The ssh-setup refusal of `args` and the key variable it names.
+fn login_refusal(server: &MockServer, args: &[String]) -> String {
+    let (_dir, mut cmd) = verify_ign(&server.uri());
+    cmd.env_remove("IGN_TEST_MAIN_LOGIN_KEY")
+        .env_remove("IGN_TEST_READ_LOGIN_KEY");
+    let out = cmd.args(args).output().expect("spawn ign");
+    let err = error_of(&out);
+    assert_eq!(err["error"]["code"], "transport_failed", "{err}");
+    let message = err["error"]["message"]
+        .as_str()
+        .expect("message")
+        .to_string();
+    let main = message.contains("IGN_TEST_MAIN_LOGIN_KEY");
+    let read = message.contains("IGN_TEST_READ_LOGIN_KEY");
+    assert!(main != read, "exactly one login is named: {message}");
+    if read { "read" } else { "main" }.to_string()
+}
+
+/// I3: `--check`, `--check --rollback-run` and the `--env` reads of
+/// `--rehearse` log in with the read login; an apply and a `--rollback-run`
+/// undo log in with the main one. Nothing is contacted.
+#[tokio::test]
+async fn projects_read_only_paths_use_the_read_login() {
+    let fx = fixture();
+    put_read_login_target(&fx);
+    let server = MockServer::start().await;
+    let hash = artifact_hash(&fx);
+    let run = "20261015T142233Z-a1b2c3";
+    let mut rehearse = check_args(&fx, "dev");
+    rehearse.retain(|a| a != "--check");
+    rehearse.extend([
+        "--rehearse".to_string(),
+        "rig".to_string(),
+        "--yes".to_string(),
+    ]);
+    for (what, args, want) in [
+        ("--check", check_args(&fx, "dev"), "read"),
+        (
+            "--check --rollback-run",
+            rollback_args(&fx, run, &["--check"]),
+            "read",
+        ),
+        ("--rehearse", rehearse, "read"),
+        (
+            "apply",
+            args_with(&fx, "v1.0.0", &["--artifact-sha256", &hash, "--yes"])
+                .into_iter()
+                .filter(|a| a != "--check")
+                .collect(),
+            "main",
+        ),
+        (
+            "--rollback-run",
+            rollback_args(&fx, run, &["--yes"]),
+            "main",
+        ),
+    ] {
+        assert_eq!(login_refusal(&server, &args), want, "{what}");
+    }
+    assert!(methods(&server).await.is_empty());
+}
+
 /// The human refusal names the entry and what to do about it. The project
 /// name in it has passed the `deploy/project.yaml` name check, which refuses
 /// control characters, so the line carries no raw terminal escape; the error
@@ -4928,7 +5011,8 @@ fn rehearse_action_runs_ign_rehearse() {
         "IGN_ENV: ${{ inputs.env }}",
         "IGN_RELEASE: ${{ inputs.release }}",
         "IGN_REPO_DIR: ${{ inputs.repo-dir }}",
-        "IGN_SSH_KEY_ENV: ${{ inputs.ssh-key-env }}",
+        "IGN_SSH_KEY_ENV: ${{ steps.check_key.outputs.name }}",
+        "IGN_SSH_KEY_ENV_INPUT: ${{ inputs.ssh-key-env }}",
         "IGN_MASTER_PROFILE: ${{ inputs.master-profile }}",
         "IGN_REHEARSAL_ENV: ${{ inputs.rehearsal-env }}",
         "IGN_REHEARSAL_PROFILE: ${{ inputs.rehearsal-profile }}",
@@ -5050,6 +5134,171 @@ fn rehearse_action_runs_ign_rehearse() {
         text.contains(unset_list),
         "the rehearse action keeps the check action's unset list:\n{unset_list}"
     );
+}
+
+/// I3: the check and rehearse actions name the check key's variable in one
+/// shared step, after the targets checkout and before ign runs: the target's
+/// read login's `key_env` when it declares one, else `ssh-key-env`. The ign
+/// step exports the key under that name with the IGN_* refusal rules; the
+/// rehearse action also keeps it under `ssh-key-env`, which its rehearsal
+/// target's ssh login names.
+#[test]
+fn check_and_rehearse_name_the_read_logins_key_variable() {
+    let check = repo_file(CHECK_ACTION);
+    let rehearse = repo_file(REHEARSE_ACTION);
+    assert_eq!(
+        shared_block(&check, "check-key-env"),
+        shared_block(&rehearse, "check-key-env")
+    );
+    for (path, text, run_name) in [
+        (CHECK_ACTION, &check, "Run ign deploy projects --check"),
+        (
+            REHEARSE_ACTION,
+            &rehearse,
+            "Run ign deploy projects --rehearse",
+        ),
+    ] {
+        let steps = steps_of(text);
+        let names: Vec<&str> = steps
+            .iter()
+            .map(|s| s.lines().next().unwrap_or_default())
+            .collect();
+        let at = |name: &str| {
+            names
+                .iter()
+                .position(|l| l.contains(&format!("name: {name}")))
+                .unwrap_or_else(|| panic!("{path}: no step {name}"))
+        };
+        let key = at("Name the check key's variable");
+        assert!(at("Checkout targets") < key && key < at(run_name), "{path}");
+        let step = step_named(&steps, "Name the check key's variable");
+        assert!(step.contains("id: check_key"), "{path}: {step}");
+        assert!(
+            step.contains("IGN_SSH_KEY_ENV: ${{ inputs.ssh-key-env }}"),
+            "{path}: {step}"
+        );
+        assert!(
+            !step.contains("ssh-key }}"),
+            "{path}: the key step sees no key"
+        );
+        let run = step_named(&steps, run_name);
+        assert!(
+            run.contains("IGN_SSH_KEY_ENV: ${{ steps.check_key.outputs.name }}"),
+            "{path}: {run}"
+        );
+        let code = code_of(&run_block(run).expect("a script"));
+        assert!(
+            code.contains(
+                "PATH|HOME|BASH_ENV|ENV|IFS|SHELLOPTS|PS4|CDPATH|GITHUB_*|RUNNER_*|ACTIONS_*|IGNITION_*|IGN_*|LD_*|DYLD_*)"
+            ),
+            "{path}: the refusal rules"
+        );
+    }
+    let steps = steps_of(&rehearse);
+    let run = step_named(&steps, "Run ign deploy projects --rehearse");
+    assert!(run.contains("IGN_SSH_KEY_ENV_INPUT: ${{ inputs.ssh-key-env }}"));
+    let code = code_of(&run_block(run).expect("a script"));
+    assert!(
+        code.contains("for key_var in \"${IGN_SSH_KEY_ENV:-}\" \"${IGN_SSH_KEY_ENV_INPUT:-}\"; do"),
+        "{code}"
+    );
+    assert!(code.contains("export \"$key_var=$IGN_SSH_KEY\""), "{code}");
+}
+
+/// I3: what the shared key-name step answers, run with bash over a targets
+/// file: the read login's `key_env` (block or flow style, quoted or not, the
+/// same on both nodes), else `ssh-key-env`; two different read names, or one
+/// that is not a variable name, stop the job.
+#[cfg(unix)]
+#[test]
+fn check_key_env_step_resolves_the_name() {
+    let check = repo_file(CHECK_ACTION);
+    let steps = steps_of(&check);
+    let run = run_block(step_named(&steps, "Name the check key's variable")).expect("a script");
+    let script: String = run
+        .lines()
+        .map(|l| l.strip_prefix("        ").unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let read = |body: &str| format!("nodes:\n  master:\n    ssh:\n      key_env: MAIN\n{body}");
+    let cases: Vec<(Option<String>, &str, Option<&str>)> = vec![
+        (None, "IN", Some("IN")),
+        (Some(read("      os: linux\n")), "IN", Some("IN")),
+        (
+            Some(read(
+                "      read:\n        user: r\n        key_env: READ_K # why\n        home: /h\n      os: linux\n",
+            )),
+            "IN",
+            Some("READ_K"),
+        ),
+        (
+            Some(read("      read: {user: r, key_env: \"FLOW\", home: /h}\n")),
+            "",
+            Some("FLOW"),
+        ),
+        (
+            Some(format!(
+                "{}  backup:\n    ssh:\n      read:\n        key_env: A\n",
+                read("      read:\n        key_env: 'A'\n")
+            )),
+            "",
+            Some("A"),
+        ),
+        (
+            Some(format!(
+                "{}  backup:\n    ssh:\n      read:\n        key_env: B\n",
+                read("      read:\n        key_env: A\n")
+            )),
+            "",
+            None,
+        ),
+        (
+            Some(read("      read:\n        key_file: /k\n      os: linux\n")),
+            "MAIN",
+            Some("MAIN"),
+        ),
+        (
+            Some(read("      read:\n        key_env: 'a b'\n")),
+            "",
+            None,
+        ),
+    ];
+    for (yaml, input, want) in cases {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let targets = dir.path().join("t");
+        std::fs::create_dir_all(targets.join("targets")).expect("mkdir");
+        if let Some(yaml) = &yaml {
+            std::fs::write(targets.join("targets/prod.yaml"), yaml).expect("write");
+        }
+        let output = dir.path().join("out");
+        std::fs::write(&output, "").expect("write");
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("IGN_ENV", "prod")
+            .env("IGN_SSH_KEY_ENV", input)
+            .env("IGN_TARGETS_DIR", &targets)
+            .env("GITHUB_OUTPUT", &output)
+            .output()
+            .expect("bash");
+        let got = std::fs::read_to_string(&output).expect("read");
+        match want {
+            Some(name) => {
+                assert!(
+                    out.status.success(),
+                    "{yaml:?}: {}",
+                    String::from_utf8_lossy(&out.stdout)
+                );
+                assert_eq!(got, format!("name={name}\n"), "{yaml:?}");
+            }
+            None => {
+                assert!(!out.status.success(), "{yaml:?} is refused");
+                assert_eq!(got, "", "{yaml:?}: no output on a refusal");
+            }
+        }
+    }
 }
 
 /// The first step refuses a bad environment name before any checkout or

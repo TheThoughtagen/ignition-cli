@@ -59,7 +59,7 @@ inputs:
     required: false
     default: 'false'
   ssh-key-env:
-    description: "Name of the environment variable that the target's nodes.*.ssh.key_env names, for example DEPLOY_SSH_KEY. It must not be PATH, HOME, BASH_ENV, ENV, IFS, SHELLOPTS, PS4 or CDPATH, and must not start with GITHUB_, RUNNER_, ACTIONS_, IGNITION_, IGN_, LD_ or DYLD_. Receives the check-ssh-key input."
+    description: "Name of the environment variable that the target's nodes.*.ssh.key_env names, for example DEPLOY_SSH_KEY. It must not be PATH, HOME, BASH_ENV, ENV, IFS, SHELLOPTS, PS4 or CDPATH, and must not start with GITHUB_, RUNNER_, ACTIONS_, IGNITION_, IGN_, LD_ or DYLD_. Receives the check-ssh-key input, unless targets/<env>.yaml declares a read login (nodes.*.ssh.read.key_env): then the key is exported under that name, which ign uses for this read-only run."
     required: false
     default: ''
   check-ssh-key:
@@ -204,6 +204,78 @@ runs:
         echo "sha=$sha" >> "$GITHUB_OUTPUT"
         echo "targets commit: $sha"
         # <<< body:targets-sha
+
+    - name: Name the check key's variable
+      id: check_key
+      shell: bash
+      env:
+        IGN_ENV: ${{ inputs.env }}
+        IGN_SSH_KEY_ENV: ${{ inputs.ssh-key-env }}
+      run: |
+        # >>> body:check-key-env
+        # >>> shared:check-key-env
+        # The check key is exported under the key_env of the target's read login
+        # (nodes.*.ssh.read.key_env), which ign uses for this read-only run, when
+        # targets/<env>.yaml declares one; otherwise under ssh-key-env, the main
+        # login's key_env. The name is checked here and again, with the IGN_*
+        # refusal rules, where the key is exported.
+        set -euo pipefail
+        fail() { echo "::error::$*"; exit 1; }
+        [[ "$IGN_ENV" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || fail "env must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+        target_file="${IGN_TARGETS_DIR:-}/targets/$IGN_ENV.yaml"
+        names=""
+        if [ -n "${IGN_TARGETS_DIR:-}" ] && [ -f "$target_file" ] && [ ! -L "$target_file" ]; then
+          # Every key_env of a `read:` block, block style (the keys indented below
+          # `read:`) or flow style (`read: {user: r, key_env: X, home: ...}`).
+          names="$(awk '
+            function unq(v) {
+              sub(/[[:space:]]+#.*$/, "", v)
+              sub(/[[:space:]]+$/, "", v)
+              if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)
+              return v
+            }
+            /^[[:space:]]*(#|$)/ { next }
+            {
+              match($0, /^[[:space:]]*/)
+              ind = RLENGTH
+              if (inr && ind <= rind) inr = 0
+              if (inr && $0 ~ /^[[:space:]]*"?key_env"?[[:space:]]*:/) {
+                v = $0
+                sub(/^[^:]*:[[:space:]]*/, "", v)
+                print unq(v)
+              }
+              if ($0 ~ /^[[:space:]]*"?read"?[[:space:]]*:/) {
+                rest = $0
+                sub(/^[^:]*:[[:space:]]*/, "", rest)
+                rest = unq(rest)
+                if (rest == "") { inr = 1; rind = ind }
+                else if (rest ~ /^\{/ && match(rest, /key_env"?[[:space:]]*:[[:space:]]*[^,}[:space:]]+/)) {
+                  v = substr(rest, RSTART, RLENGTH)
+                  sub(/^[^:]*:[[:space:]]*/, "", v)
+                  print unq(v)
+                }
+              }
+            }
+          ' "$target_file" | sort -u)" || fail "could not read targets/$IGN_ENV.yaml"
+        fi
+        count=0
+        if [ -n "$names" ]; then count="$(printf '%s\n' "$names" | wc -l | tr -d '[:space:]')"; fi
+        if [ "$count" -gt 1 ]; then
+          fail "the read logins of targets/$IGN_ENV.yaml name more than one key_env; one check key serves them all, so give every read login the same key_env"
+        fi
+        if [ "$count" -eq 1 ]; then
+          name="$names"
+          echo "check key: the read login's key_env $name"
+        else
+          name="${IGN_SSH_KEY_ENV:-}"
+          if [ -n "$name" ]; then echo "check key: ssh-key-env $name"; fi
+        fi
+        if [ -n "$name" ] && ! [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+          fail "the check key's variable must be an environment variable name"
+        fi
+        echo "name=$name" >> "$GITHUB_OUTPUT"
+        # <<< shared:check-key-env
+        # <<< body:check-key-env
 
     - name: Install ign
       shell: bash
@@ -374,7 +446,7 @@ runs:
         IGN_ENV: ${{ inputs.env }}
         IGN_RELEASE: ${{ inputs.release }}
         IGN_REPO_DIR: ${{ inputs.repo-dir }}
-        IGN_SSH_KEY_ENV: ${{ inputs.ssh-key-env }}
+        IGN_SSH_KEY_ENV: ${{ steps.check_key.outputs.name }}
         IGN_MASTER_PROFILE: ${{ inputs.master-profile }}
         IGN_BACKUP_PROFILE: ''
         IGN_SSH_KEY: ${{ inputs.check-ssh-key }}

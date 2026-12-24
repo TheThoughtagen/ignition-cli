@@ -3867,10 +3867,19 @@ async fn dispatch(cli: Cli, mode: RenderMode) -> (Option<String>, Result<ActionO
                     Some(_) => actions::deploy_projects::load_project_for_rollback(&input),
                     None => actions::deploy_projects::load_project(&input),
                 };
-                let loaded = match loaded {
+                let mut loaded = match loaded {
                     Ok(loaded) => loaded,
                     Err(err) => return (None, Err(err)),
                 };
+                // I3: a read-only path (`--check`, which `--check
+                // --rollback-run` is too, and `--rehearse`, which only reads
+                // `--env`) logs in to every ssh node with its `ssh.read` login
+                // when the target declares one. Every host and transport below
+                // is built from this target; a writing path keeps the main
+                // login.
+                if check || rehearse.is_some() {
+                    loaded.target = loaded.target.for_reading();
+                }
                 // Decision C for owned tags (26-05, TAGDEP-10): only the
                 // project file says whether the project owns providers, so
                 // this is checked after the offline load and still before

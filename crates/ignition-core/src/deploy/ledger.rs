@@ -671,6 +671,8 @@ mod tests {
                 known_hosts: "known_hosts".to_string(),
                 connect_timeout_s: None,
                 op_timeout_s: None,
+                read: None,
+                records_home: None,
             }),
             local: None,
             gateway_name: None,
