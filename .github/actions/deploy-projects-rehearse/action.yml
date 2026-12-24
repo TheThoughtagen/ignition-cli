@@ -42,6 +42,26 @@ inputs:
     description: Verify the rehearsal gateway's TLS certificate (exactly true or false).
     required: false
     default: 'true'
+  tag-delete-user:
+    description: "Optional. The user ign sends (HTTP Basic) to the rehearsal gateway's tagDelete route, so a rehearsal can delete the tags a release removes. Set it with tag-delete-password, tag-delete-user-source and tag-delete-role, or leave all of them empty (then nothing changes: no route is installed and no caller pair reaches ign). It is exported as IGNITION_TAG_DELETE_USER_<rehearsal-profile> for the rehearsal profile only; env's profile never gets one."
+    required: false
+    default: ''
+  tag-delete-password:
+    description: "That user's password, exported as IGNITION_TAG_DELETE_PASSWORD_<rehearsal-profile>. Pass a secret. It is masked and never printed."
+    required: false
+    default: ''
+  tag-delete-repo:
+    description: "The repo or repos (one path per line, relative to the workspace, where the project is checked out at project/) whose deploy/project.yaml tag_providers become the route's provider allowlist, each passed as --tag-delete-repo. Empty means the project repo, project/<repo-dir>."
+    required: false
+    default: ''
+  tag-delete-user-source:
+    description: "The user source of tag-delete-user, passed as --tag-delete-user-source: the route's WebDev auth requires a user of this source (1 to 64 letters, digits, space, _, - or .)."
+    required: false
+    default: ''
+  tag-delete-role:
+    description: "The role the route requires, passed as --tag-delete-role (1 to 64 letters, digits, space, _, - or .)."
+    required: false
+    default: ''
   allow-first-change:
     description: "A reason (passed to ign as --allow-first-change) to rehearse the first tag change of a project that has no release record yet. Empty passes nothing. It must not start with '-'."
     required: false
@@ -489,6 +509,148 @@ runs:
         echo "IGNITION_CLI_CONFIG=$cfg_native" >> "$GITHUB_ENV"
         # <<< body:write-config
 
+    - name: Install the rehearsal gateway's tagDelete route
+      id: tag_delete
+      shell: bash
+      env:
+        IGN_TAG_DELETE_USER: ${{ inputs.tag-delete-user }}
+        IGN_TAG_DELETE_PASSWORD: ${{ inputs.tag-delete-password }}
+        IGN_TAG_DELETE_REPO: ${{ inputs.tag-delete-repo }}
+        IGN_TAG_DELETE_USER_SOURCE: ${{ inputs.tag-delete-user-source }}
+        IGN_TAG_DELETE_ROLE: ${{ inputs.tag-delete-role }}
+        IGN_REPO_DIR: ${{ inputs.repo-dir }}
+        IGN_REHEARSAL_PROFILE: ${{ inputs.rehearsal-profile }}
+        IGN_REHEARSAL_URL: ${{ inputs.rehearsal-url }}
+        IGN_REHEARSAL_SSL_VERIFY: ${{ inputs.rehearsal-ssl-verify }}
+        IGN_REHEARSAL_TOKEN: ${{ inputs.rehearsal-token }}
+      run: |
+        # >>> body:tag-delete
+        # With the tag-delete inputs, ign webdev deploy --with-tag-delete installs the
+        # tagDelete route on the REHEARSAL profile, so the rehearsal can delete the tags a
+        # release removes; ign stores the route secret in this run's config. Without
+        # them nothing happens. Only the rehearsal profile's token and caller pair reach
+        # ign here; env's profile is never given a tagDelete pair.
+        set -uo pipefail
+        fail() { echo "::error::$*"; exit 1; }
+        upper() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | tr -c 'A-Z0-9' '_'; }
+        user="${IGN_TAG_DELETE_USER:-}"
+        password="${IGN_TAG_DELETE_PASSWORD:-}"
+        if [[ "$password" =~ [[:cntrl:]] ]]; then
+          fail "tag-delete-password must be one line without control characters"
+        fi
+        if [ -n "$password" ]; then echo "::add-mask::$password"; fi
+        if [ -z "$user" ] && [ -z "$password" ]; then
+          if [ -n "${IGN_TAG_DELETE_REPO:-}" ] || [ -n "${IGN_TAG_DELETE_USER_SOURCE:-}" ] || [ -n "${IGN_TAG_DELETE_ROLE:-}" ]; then
+            fail "tag-delete-repo, tag-delete-user-source and tag-delete-role are used only with tag-delete-user and tag-delete-password"
+          fi
+          echo "enabled=false" >> "$GITHUB_OUTPUT"
+          echo "tagDelete: not installed on the rehearsal gateway (no tag-delete-user)"
+          exit 0
+        fi
+        if [ -z "$user" ] || [ -z "$password" ]; then
+          fail "tag-delete-user and tag-delete-password must be given together"
+        fi
+        if [[ "$user" =~ [[:cntrl:]] ]]; then
+          fail "tag-delete-user must be one line without control characters"
+        fi
+        name_re='^[A-Za-z0-9 _.-]{1,64}$'
+        [[ "${IGN_TAG_DELETE_USER_SOURCE:-}" =~ $name_re ]] \
+          || fail "tag-delete-user-source must be 1 to 64 letters, digits, space, _, - or ."
+        [[ "${IGN_TAG_DELETE_ROLE:-}" =~ $name_re ]] \
+          || fail "tag-delete-role must be 1 to 64 letters, digits, space, _, - or ."
+        # >>> tag-delete-transport
+        # ign's transport rule for the caller pair and the route secret: https, or http
+        # to a loopback host (localhost, 127.0.0.0/8, ::1); an unverified certificate
+        # only to a loopback host.
+        td_url="$IGN_REHEARSAL_URL"
+        td_scheme="$(printf '%s' "${td_url%%://*}" | tr '[:upper:]' '[:lower:]')"
+        td_rest="${td_url#*://}"
+        td_authority="${td_rest%%[/?#]*}"
+        case "$td_authority" in
+          *@*) fail "rehearsal-url must not carry user information when tag-delete-user is set" ;;
+        esac
+        if [[ "$td_authority" == \[* ]]; then
+          td_host="${td_authority%%]*}]"
+        else
+          td_host="${td_authority%%:*}"
+        fi
+        td_host="$(printf '%s' "$td_host" | tr '[:upper:]' '[:lower:]')"
+        td_loopback=false
+        if [ "$td_host" = localhost ] || [ "$td_host" = "[::1]" ] \
+          || [[ "$td_host" =~ ^127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
+          td_loopback=true
+        fi
+        case "$td_scheme" in
+          https)
+            if [ "${IGN_REHEARSAL_SSL_VERIFY:-}" != true ] && [ "$td_loopback" != true ]; then
+              fail "tagDelete needs rehearsal-ssl-verify true for a gateway that is not on a loopback host"
+            fi
+            ;;
+          http)
+            [ "$td_loopback" = true ] \
+              || fail "tagDelete needs an https rehearsal-url, or http to a loopback host"
+            ;;
+          *) fail "tagDelete needs an https rehearsal-url, or http to a loopback host" ;;
+        esac
+        # <<< tag-delete-transport
+        repo_args=()
+        repos="${IGN_TAG_DELETE_REPO:-}"
+        if [ -z "${repos//[[:space:]]/}" ]; then repos="project/$IGN_REPO_DIR"; fi
+        while IFS= read -r r || [ -n "$r" ]; do
+          r="${r%$'\r'}"
+          [ -n "$r" ] || continue
+          case "$r" in
+            -*|/*|?:*|*\\*) fail "each tag-delete-repo must be a relative path inside the workspace that does not start with -" ;;
+          esac
+          case "/$r/" in
+            */../*) fail "each tag-delete-repo must be a relative path inside the workspace" ;;
+          esac
+          [[ "$r" =~ [[:cntrl:]] ]] && fail "each tag-delete-repo must be a path without control characters"
+          [ -d "$r" ] || fail "tag-delete-repo $r is not a directory of the workspace"
+          repo_args+=(--tag-delete-repo "$r")
+        done <<< "$repos"
+        [ "${#repo_args[@]}" -gt 0 ] || fail "tag-delete-repo names no path"
+        # Only the rehearsal profile's variables reach ign.
+        for v in IGNITION_TOKEN IGNITION_USER IGNITION_PASSWORD IGNITION_PROFILE IGNITION_YES IGNITION_JSON IGNITION_URL; do
+          unset "$v"
+        done
+        while IFS= read -r v; do
+          unset "$v"
+        done < <(compgen -v IGNITION_TOKEN_ || true)
+        while IFS= read -r v; do
+          unset "$v"
+        done < <(compgen -v IGNITION_TAG_DELETE_ || true)
+        suffix="$(upper "$IGN_REHEARSAL_PROFILE")"
+        export "IGNITION_TOKEN_$suffix=$IGN_REHEARSAL_TOKEN"
+        export "IGNITION_TAG_DELETE_USER_$suffix=$user"
+        export "IGNITION_TAG_DELETE_PASSWORD_$suffix=$password"
+        unset IGN_TAG_DELETE_USER IGN_TAG_DELETE_PASSWORD IGN_REHEARSAL_TOKEN user password
+        root="$RUNNER_TEMP"
+        if [ "$RUNNER_OS" = "Windows" ]; then root="$(cygpath -u "$RUNNER_TEMP")"; fi
+        td_out="$root/ign-tag-delete"
+        rm -rf -- "$td_out"
+        mkdir -p "$td_out"
+        if ! "$IGN_BIN" --profile "$IGN_REHEARSAL_PROFILE" webdev deploy --with-tag-delete \
+          "${repo_args[@]}" --tag-delete-user-source "$IGN_TAG_DELETE_USER_SOURCE" \
+          --tag-delete-role "$IGN_TAG_DELETE_ROLE" --json \
+          > "$td_out/deploy.stdout.json" 2> "$td_out/deploy.stderr.json"; then
+          # ign's error envelope names no secret, credential or token.
+          cat "$td_out/deploy.stderr.json"
+          fail "ign webdev deploy --with-tag-delete failed on the rehearsal profile; nothing was rehearsed"
+        fi
+        if ! "$IGN_BIN" --profile "$IGN_REHEARSAL_PROFILE" webdev status --json \
+          > "$td_out/status.stdout.json" 2> "$td_out/status.stderr.json"; then
+          cat "$td_out/status.stderr.json"
+          fail "ign webdev status failed on the rehearsal profile after the tagDelete install"
+        fi
+        if ! tr -d ' \t\r\n' < "$td_out/status.stdout.json" | grep -q '"route":"tagDelete","status":"present"'; then
+          cat "$td_out/status.stdout.json"
+          fail "ign webdev status does not show tagDelete present on the rehearsal profile after the install"
+        fi
+        echo "tagDelete: installed on the rehearsal profile $IGN_REHEARSAL_PROFILE and present"
+        echo "enabled=true" >> "$GITHUB_OUTPUT"
+        # <<< body:tag-delete
+
     - name: Run ign deploy projects --rehearse
       id: run
       shell: bash
@@ -511,6 +673,9 @@ runs:
         IGN_REHEARSAL_TOKEN: ${{ inputs.rehearsal-token }}
         IGNITION_GIT_TOKEN: ${{ inputs.git-token }}
         IGN_ALLOW_DOWNGRADE: ${{ inputs.allow-downgrade }}
+        IGN_TAG_DELETE_ENABLED: ${{ steps.tag_delete.outputs.enabled }}
+        IGN_TAG_DELETE_USER: ${{ inputs.tag-delete-user }}
+        IGN_TAG_DELETE_PASSWORD: ${{ inputs.tag-delete-password }}
       run: |
         # >>> body:run-rehearse
         # The check action's ign-env block, with the rehearsal gateway's token where
@@ -535,6 +700,15 @@ runs:
         while IFS= read -r v; do
           unset "$v"
         done < <(compgen -v IGNITION_TAG_DELETE_ || true)
+        # When the install step put tagDelete on the rehearsal gateway, the rehearsal's
+        # caller pair goes under the rehearsal profile's names only; env's profile never
+        # gets one.
+        if [ "${IGN_TAG_DELETE_ENABLED:-}" = true ]; then
+          [ -n "${IGN_REHEARSAL_PROFILE:-}" ] || fail "rehearsal-profile is empty"
+          export "IGNITION_TAG_DELETE_USER_$(upper "$IGN_REHEARSAL_PROFILE")=$IGN_TAG_DELETE_USER"
+          export "IGNITION_TAG_DELETE_PASSWORD_$(upper "$IGN_REHEARSAL_PROFILE")=$IGN_TAG_DELETE_PASSWORD"
+        fi
+        unset IGN_TAG_DELETE_USER IGN_TAG_DELETE_PASSWORD
         if [ "$RUNNER_OS" = "Windows" ]; then
           sysroot="$(cygpath -u "${SYSTEMROOT:-C:/Windows}")"
           PATH="$sysroot/System32/OpenSSH:$PATH"

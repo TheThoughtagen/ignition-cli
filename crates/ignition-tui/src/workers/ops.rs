@@ -298,7 +298,9 @@ pub fn fire_webdev_status(state: &mut AppState) {
                 .get(&profile)
                 .and_then(|entry| entry.webdev_secret.clone())
         });
-        actions::webdev::webdev_status(&*client, "ign-cli", secret.as_deref()).await
+        // The TUI sweep leaves tagDelete out: its caller credential is an
+        // env pair the cockpit does not hold; `ign webdev status` reports it.
+        actions::webdev::webdev_status(&*client, "ign-cli", secret.as_deref(), None).await
     });
 }
 

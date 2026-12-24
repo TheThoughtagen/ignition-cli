@@ -475,10 +475,11 @@ impl std::fmt::Debug for TagDeleteConfig {
 }
 
 impl TagDeleteConfig {
-    /// The route client in [`seam::DEFAULT_PROJECT`], or
+    /// The route client in WebDev project `project` (the deploy and the
+    /// rehearsal use [`seam::DEFAULT_PROJECT`]), or
     /// `tag_delete_not_configured` for `profile_name` naming the missing
     /// parts. Nothing is sent either way.
-    pub fn client(&self, profile_name: &str) -> Result<TagDeleteClient, CoreError> {
+    pub fn client(&self, profile_name: &str, project: &str) -> Result<TagDeleteClient, CoreError> {
         match self {
             Self::Configured {
                 user,
@@ -490,7 +491,7 @@ impl TagDeleteConfig {
                 profile_name,
                 url,
                 *ssl_verify,
-                seam::DEFAULT_PROJECT,
+                project,
                 user.clone(),
                 password.clone(),
                 secret.clone(),
@@ -857,7 +858,9 @@ mod tests {
                 "IGNITION_TAG_DELETE_PASSWORD_TD_CFG_B".to_string(),
             ]
         );
-        let err = config.client("td-cfg-b").expect_err("not configured");
+        let err = config
+            .client("td-cfg-b", seam::DEFAULT_PROJECT)
+            .expect_err("not configured");
         assert_eq!(err.code(), "tag_delete_not_configured");
         assert_eq!(err.exit_code(), 6);
         let rendered = format!(
@@ -916,7 +919,9 @@ mod tests {
         let debug = format!("{config:?}");
         assert!(!debug.contains("CANARY"), "{debug}");
         assert!(!debug.contains(CANARY_SECRET), "{debug}");
-        let client = config.client("td-cfg-c").expect("configured");
+        let client = config
+            .client("td-cfg-c", seam::DEFAULT_PROJECT)
+            .expect("configured");
         let debug = format!("{client:?}");
         assert!(
             !debug.contains("CANARY") && !debug.contains(CANARY_SECRET),

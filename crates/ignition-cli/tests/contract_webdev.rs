@@ -700,3 +700,107 @@ async fn webdev_deploy_tag_delete_keeps_the_live_allowlist() {
     );
     assert_eq!(data["data"]["warnings"], serde_json::json!([]));
 }
+
+/// `ign webdev status` reports tagDelete when the profile stores its route
+/// secret: one handshake with the secret header and Basic of the caller env
+/// pair (never the API token); without the pair the row is `not_configured`
+/// and nothing is sent to the route; without a stored secret there is no
+/// row. tagDelete never gates `ok`.
+#[tokio::test]
+async fn webdev_status_reports_tag_delete_when_its_secret_is_stored() {
+    let server = wiremock::MockServer::start().await;
+    for route in ALWAYS_ON {
+        mount_probe_present(&server, route, ignition_core::webdev::ROUTE_BUNDLE_VERSION).await;
+    }
+    let secret = "e".repeat(64);
+    // Basic deployer:Pw-fake-Z9
+    let basic = "Basic ZGVwbG95ZXI6UHctZmFrZS1aOQ==";
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path(
+            "/system/webdev/ign-cli/cli/tagDelete",
+        ))
+        .and(wiremock::matchers::header(
+            "X-Ignition-CLI-Secret",
+            secret.as_str(),
+        ))
+        .and(wiremock::matchers::header("authorization", basic))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "data": {
+                    "routeVersion": ignition_core::webdev::ROUTE_BUNDLE_VERSION,
+                    "minCli": "1.0.0",
+                    "providers": ["PlantA"],
+                    "maxPaths": 500,
+                    "maxPathChars": 1024,
+                },
+            })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (_dir, config) = isolated_config();
+    write_profile_config(&config, "http://ignored.example.com");
+    let status = |pair: bool| {
+        let mut command = Command::cargo_bin("ign").expect("binary 'ign' not found");
+        command
+            .env("IGNITION_CLI_CONFIG", &config)
+            .env("IGNITION_TOKEN", "mock:name-key")
+            .env("IGNITION_URL", server.uri())
+            .env_remove("IGNITION_TAG_DELETE_USER_DEV")
+            .env_remove("IGNITION_TAG_DELETE_PASSWORD_DEV");
+        if pair {
+            command
+                .env("IGNITION_TAG_DELETE_USER_DEV", "deployer")
+                .env("IGNITION_TAG_DELETE_PASSWORD_DEV", "Pw-fake-Z9");
+        }
+        let out = command
+            .args(["webdev", "status", "--json"])
+            .output()
+            .expect("spawn ign");
+        assert!(out.status.success(), "{out:?}");
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !all.contains(&secret) && !all.contains("Pw-fake-Z9"),
+            "redaction"
+        );
+        let data: Value = serde_json::from_slice(&out.stdout).expect("json");
+        data["data"].clone()
+    };
+    let row = |data: &Value| {
+        data["routes"]
+            .as_array()
+            .expect("routes")
+            .iter()
+            .find(|row| row["route"] == "tagDelete")
+            .cloned()
+    };
+
+    let data = status(true);
+    assert_eq!(row(&data), None, "no stored secret: no row");
+
+    let mut loaded = ignition_core::config::load(&config).expect("config loads");
+    loaded
+        .profiles
+        .get_mut("dev")
+        .expect("dev")
+        .webdev_tag_delete_secret = Some(secret.clone());
+    ignition_core::config::save(&config, &loaded).expect("seed");
+
+    let data = status(false);
+    assert_eq!(row(&data).expect("row")["status"], "not_configured");
+    assert_eq!(data["ok"], true);
+
+    let data = status(true);
+    let got = row(&data).expect("row");
+    assert_eq!(got["status"], "present", "{data}");
+    assert_eq!(
+        got["deployed_version"],
+        ignition_core::webdev::ROUTE_BUNDLE_VERSION
+    );
+    assert_eq!(data["ok"], true);
+}

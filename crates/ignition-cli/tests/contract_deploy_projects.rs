@@ -4973,6 +4973,11 @@ fn rehearse_action_declares_its_inputs_and_outputs() {
             "rehearsal-ssl-verify",
             "allow-first-change",
             "artifact-suffix",
+            "tag-delete-user",
+            "tag-delete-password",
+            "tag-delete-repo",
+            "tag-delete-user-source",
+            "tag-delete-role",
         ]
         .map(String::from),
     );
@@ -5101,10 +5106,24 @@ fn rehearse_action_runs_ign_rehearse() {
     );
 
     // Tokens: each input is read once, in the environment of this step, and
-    // becomes IGNITION_TOKEN_<UPPER(profile)> for ign alone.
-    for input in ["inputs.check-token", "inputs.rehearsal-token"] {
-        assert_eq!(text.matches(input).count(), 1, "{input} is used once");
-    }
+    // becomes IGNITION_TOKEN_<UPPER(profile)> for ign alone. The rehearsal
+    // token is read once more, by the tagDelete install step, which talks to
+    // the rehearsal gateway only.
+    assert_eq!(
+        text.matches("inputs.check-token").count(),
+        1,
+        "check-token is used once"
+    );
+    assert_eq!(
+        text.matches("inputs.rehearsal-token").count(),
+        2,
+        "rehearsal-token"
+    );
+    assert!(
+        step_named(&steps_of(&text), TAG_DELETE_STEP)
+            .contains("IGN_REHEARSAL_TOKEN: ${{ inputs.rehearsal-token }}"),
+        "the second use is the tagDelete install"
+    );
     assert!(
         step.contains("IGN_MASTER_TOKEN: ${{ inputs.check-token }}")
             && step.contains("IGN_REHEARSAL_TOKEN: ${{ inputs.rehearsal-token }}"),
@@ -5806,6 +5825,375 @@ fn rollback_release_and_project_ref_docs_are_current() {
             && readme.contains("deploys the commit that triggered it"),
         "the README note on the reusable workflow"
     );
+}
+
+/// The rehearse action's tagDelete inputs, all optional and empty by default.
+const TAG_DELETE_INPUTS: [&str; 5] = [
+    "tag-delete-user",
+    "tag-delete-password",
+    "tag-delete-repo",
+    "tag-delete-user-source",
+    "tag-delete-role",
+];
+
+/// The name of the rehearse action's tagDelete install step.
+const TAG_DELETE_STEP: &str = "Install the rehearsal gateway's tagDelete route";
+
+/// What one run of the tagDelete install step did: its exit status, its
+/// output, what it wrote to GITHUB_OUTPUT, and the calls the fake ign saw
+/// (one line of args, then the IGNITION_ variables it was given, per call).
+#[cfg(unix)]
+struct TagDeleteStepRun {
+    ok: bool,
+    log: String,
+    output: String,
+    calls: String,
+}
+
+/// Run the rehearse action's tagDelete step with bash against a fake ign
+/// that records its calls and answers `webdev status` with `status_body`.
+#[cfg(unix)]
+fn run_tag_delete_step(inputs: &[(&str, &str)], status_body: &str) -> TagDeleteStepRun {
+    let text = repo_file(REHEARSE_ACTION);
+    let script = run_block(step_named(&steps_of(&text), TAG_DELETE_STEP)).expect("a script");
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("project/sub")).expect("mkdir");
+    let calls = dir.path().join("calls");
+    let status = dir.path().join("status.json");
+    std::fs::write(&status, status_body).expect("status body");
+    let fake = dir.path().join("ign");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/usr/bin/env bash\n\
+             printf 'ARGS %s\\n' \"$*\" >> '{calls}'\n\
+             env | grep '^IGNITION_' | sort >> '{calls}'\n\
+             case \"$*\" in *'webdev status'*) cat '{status}' ;; *) echo '{{\"ok\":true}}' ;; esac\n",
+            calls = calls.display(),
+            status = status.display()
+        ),
+    )
+    .expect("fake ign");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let output = dir.path().join("github_output");
+    std::fs::write(&output, "").expect("output");
+    let mut cmd = std::process::Command::new("bash");
+    cmd.arg("-c")
+        .arg(&script)
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", dir.path())
+        .env("RUNNER_TEMP", dir.path())
+        .env("RUNNER_OS", "Linux")
+        .env("GITHUB_OUTPUT", &output)
+        .env("IGN_BIN", &fake)
+        .env("IGN_REPO_DIR", "sub")
+        .env("IGN_MASTER_PROFILE", "prod")
+        .env("IGN_REHEARSAL_PROFILE", "rig-a")
+        .env("IGN_REHEARSAL_URL", "https://rehearsal.example.com:8043")
+        .env("IGN_REHEARSAL_SSL_VERIFY", "true")
+        .env("IGN_REHEARSAL_TOKEN", "rig-token")
+        // the runner's own environment: never passed on
+        .env("IGNITION_TAG_DELETE_USER_PROD", "runner-user")
+        .env("IGNITION_TAG_DELETE_PASSWORD_PROD", "runner-pass")
+        .env("IGNITION_TOKEN_PROD", "runner-token");
+    for name in TAG_DELETE_INPUTS {
+        let var = format!("IGN_{}", name.to_uppercase().replace('-', "_"));
+        cmd.env(&var, "");
+    }
+    for (name, value) in inputs {
+        let var = format!("IGN_{}", name.to_uppercase().replace('-', "_"));
+        cmd.env(var, value);
+    }
+    let done = cmd.output().expect("bash");
+    TagDeleteStepRun {
+        ok: done.status.success(),
+        log: format!(
+            "{}{}",
+            String::from_utf8_lossy(&done.stdout),
+            String::from_utf8_lossy(&done.stderr)
+        ),
+        output: std::fs::read_to_string(&output).unwrap_or_default(),
+        calls: std::fs::read_to_string(&calls).unwrap_or_default(),
+    }
+}
+
+/// tagDelete on the rehearsal gateway: the rehearse action declares the five
+/// inputs, all optional and empty; the install step sits between the config
+/// and the rehearsal and always runs; the README documents each input.
+#[test]
+fn rehearse_action_declares_the_tag_delete_inputs() {
+    let text = repo_file(REHEARSE_ACTION);
+    for name in TAG_DELETE_INPUTS {
+        assert_eq!(
+            input_contract(&text, name),
+            ["required: false", "default: ''"],
+            "{name}"
+        );
+    }
+    let steps = steps_of(&text);
+    let index = |name: &str| {
+        steps
+            .iter()
+            .position(|step| step.contains(&format!("- name: {name}\n")))
+            .unwrap_or_else(|| panic!("no step {name}"))
+    };
+    let step = index(TAG_DELETE_STEP);
+    assert!(index("Write ign config") < step && step < index("Run ign deploy projects --rehearse"));
+    let body = steps[step].clone();
+    assert!(body.contains("id: tag_delete"), "{body}");
+    assert!(!body.contains("    if:"), "the step always runs: {body}");
+    for (var, input) in [
+        ("IGN_TAG_DELETE_USER", "tag-delete-user"),
+        ("IGN_TAG_DELETE_PASSWORD", "tag-delete-password"),
+        ("IGN_TAG_DELETE_REPO", "tag-delete-repo"),
+        ("IGN_TAG_DELETE_USER_SOURCE", "tag-delete-user-source"),
+        ("IGN_TAG_DELETE_ROLE", "tag-delete-role"),
+        ("IGN_REHEARSAL_PROFILE", "rehearsal-profile"),
+        ("IGN_REHEARSAL_URL", "rehearsal-url"),
+        ("IGN_REHEARSAL_SSL_VERIFY", "rehearsal-ssl-verify"),
+        ("IGN_REHEARSAL_TOKEN", "rehearsal-token"),
+    ] {
+        assert!(
+            body.contains(&format!("{var}: ${{{{ inputs.{input} }}}}")),
+            "{var}"
+        );
+    }
+    let readme = repo_file("README.md");
+    let at = readme
+        .find("Inputs of the `deploy-projects-rehearse` action")
+        .expect("the rehearse table");
+    let table = &readme[at..at + readme[at..].find("\n\n\n").unwrap_or(readme.len() - at)];
+    for name in TAG_DELETE_INPUTS {
+        assert!(
+            table.contains(&format!("`{name}`")),
+            "the README lacks {name}"
+        );
+    }
+}
+
+/// Without the tagDelete inputs nothing changes: no ign call, enabled=false.
+/// A half pair or a stray tagDelete input stops the job before ign runs.
+#[cfg(unix)]
+#[test]
+fn rehearse_tag_delete_step_is_inert_without_its_inputs() {
+    let run = run_tag_delete_step(&[], "");
+    assert!(run.ok, "{}", run.log);
+    assert_eq!(run.output, "enabled=false\n");
+    assert_eq!(run.calls, "", "ign was not run");
+    for inputs in [
+        vec![("tag-delete-role", "Deployer")],
+        vec![("tag-delete-user-source", "default")],
+        vec![("tag-delete-repo", "project")],
+        vec![("tag-delete-user", "deployer")],
+        vec![("tag-delete-password", "Pw-fake-Z9")],
+        vec![
+            ("tag-delete-user", "deployer"),
+            ("tag-delete-password", "Pw-fake-Z9"),
+            ("tag-delete-role", "Deployer"),
+        ],
+        vec![
+            ("tag-delete-user", "deployer"),
+            ("tag-delete-password", "Pw-fake-Z9"),
+            ("tag-delete-user-source", "default"),
+            ("tag-delete-role", "Bad;Role"),
+        ],
+        vec![
+            ("tag-delete-user", "deployer"),
+            ("tag-delete-password", "Pw-fake-Z9"),
+            ("tag-delete-user-source", "default"),
+            ("tag-delete-role", "Deployer"),
+            ("tag-delete-repo", "../outside"),
+        ],
+        vec![
+            ("tag-delete-user", "deployer"),
+            ("tag-delete-password", "Pw-fake-Z9"),
+            ("tag-delete-user-source", "default"),
+            ("tag-delete-role", "Deployer"),
+            ("tag-delete-repo", "-x"),
+        ],
+    ] {
+        let run = run_tag_delete_step(&inputs, "");
+        assert!(!run.ok, "{inputs:?} must refuse");
+        assert_eq!(run.calls, "", "{inputs:?}: ign was not run");
+        assert!(
+            !run.log
+                .lines()
+                .any(|l| l.contains("Pw-fake-Z9") && !l.starts_with("::add-mask::")),
+            "{inputs:?}: the password leaked"
+        );
+    }
+}
+
+/// The full set installs the route on the rehearsal profile only, hands the
+/// caller pair to ign under that profile's names alone (the runner's own
+/// tagDelete and token variables never reach ign), and checks that
+/// `ign webdev status` then shows tagDelete present.
+#[cfg(unix)]
+#[test]
+fn rehearse_tag_delete_step_installs_on_the_rehearsal_profile_only() {
+    let full = [
+        ("tag-delete-user", "deployer"),
+        ("tag-delete-password", "Pw-fake-Z9"),
+        ("tag-delete-user-source", "default"),
+        ("tag-delete-role", "Tag Deleter"),
+    ];
+    let present = r#"{"ok":true,"data":{"ok":true,"project":"ign-cli","routes":[{"deployed_version":"1.3.0","expected_version":"1.3.0","route":"tagDelete","status":"present"}]}}"#;
+    let run = run_tag_delete_step(&full, present);
+    assert!(run.ok, "{}", run.log);
+    assert_eq!(run.output, "enabled=true\n");
+    let calls: Vec<&str> = run.calls.lines().collect();
+    let args: Vec<&str> = calls
+        .iter()
+        .copied()
+        .filter(|l| l.starts_with("ARGS "))
+        .collect();
+    assert_eq!(
+        args,
+        [
+            "ARGS --profile rig-a webdev deploy --with-tag-delete --tag-delete-repo project/sub --tag-delete-user-source default --tag-delete-role Tag Deleter --json",
+            "ARGS --profile rig-a webdev status --json",
+        ]
+    );
+    let env: Vec<&str> = calls
+        .iter()
+        .copied()
+        .filter(|l| !l.starts_with("ARGS "))
+        .collect();
+    for want in [
+        "IGNITION_TAG_DELETE_PASSWORD_RIG_A=Pw-fake-Z9",
+        "IGNITION_TAG_DELETE_USER_RIG_A=deployer",
+        "IGNITION_TOKEN_RIG_A=rig-token",
+    ] {
+        assert!(env.contains(&want), "{want}: {env:?}");
+    }
+    assert!(
+        env.iter()
+            .all(|l| l.starts_with("IGNITION_TAG_DELETE_USER_RIG_A=")
+                || l.starts_with("IGNITION_TAG_DELETE_PASSWORD_RIG_A=")
+                || l.starts_with("IGNITION_TOKEN_RIG_A=")
+                || l.starts_with("IGNITION_CLI_CONFIG=")),
+        "only the rehearsal profile's variables: {env:?}"
+    );
+    let leaked: Vec<&str> = run
+        .log
+        .lines()
+        .filter(|l| l.contains("Pw-fake-Z9") && !l.starts_with("::add-mask::"))
+        .collect();
+    assert!(leaked.is_empty(), "the password is printed: {leaked:?}");
+    assert!(
+        run.log.contains("::add-mask::Pw-fake-Z9"),
+        "the password is masked"
+    );
+
+    // several repos, one per line
+    let mut repos = full.to_vec();
+    repos.push(("tag-delete-repo", "project\nproject/sub\n"));
+    let run = run_tag_delete_step(&repos, present);
+    assert!(run.ok, "{}", run.log);
+    assert!(
+        run.calls.contains(
+            "--tag-delete-repo project --tag-delete-repo project/sub --tag-delete-user-source"
+        ),
+        "{}",
+        run.calls
+    );
+
+    // status without a present tagDelete row stops the job
+    for body in [
+        r#"{"ok":true,"data":{"routes":[{"route":"tagDelete","status":"auth_gated"}]}}"#,
+        r#"{"ok":true,"data":{"routes":[{"route":"tags","status":"present"}]}}"#,
+    ] {
+        let run = run_tag_delete_step(&full, body);
+        assert!(!run.ok, "{body}");
+    }
+}
+
+/// The transport rule ign holds the caller pair to: https, or http to a
+/// loopback host; an unverified certificate only to a loopback host.
+#[cfg(unix)]
+#[test]
+fn rehearse_tag_delete_step_refuses_an_unsafe_transport() {
+    let full = [
+        ("tag-delete-user", "deployer"),
+        ("tag-delete-password", "Pw-fake-Z9"),
+        ("tag-delete-user-source", "default"),
+        ("tag-delete-role", "Deployer"),
+    ];
+    let present = r#"{"data":{"routes":[{"route":"tagDelete","status":"present"}]}}"#;
+    let with = |url: &str, verify: &str| {
+        let text = repo_file(REHEARSE_ACTION);
+        let script = run_block(step_named(&steps_of(&text), TAG_DELETE_STEP)).expect("a script");
+        // the transport check is the step's own, before ign runs
+        let at = script
+            .find("# >>> tag-delete-transport")
+            .expect("the transport block");
+        let end = script.find("# <<< tag-delete-transport").expect("its end");
+        let block = &script[at..end];
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!("set -euo pipefail\nfail() {{ echo \"::error::$*\"; exit 1; }}\n{block}\necho passed"))
+            .env("IGN_REHEARSAL_URL", url)
+            .env("IGN_REHEARSAL_SSL_VERIFY", verify)
+            .output()
+            .expect("bash");
+        String::from_utf8_lossy(&out.stdout).contains("passed")
+    };
+    for (url, verify, ok) in [
+        ("https://rehearsal.example.com:8043", "true", true),
+        ("HTTPS://Rehearsal.Example.com", "true", true),
+        ("https://rehearsal.example.com", "false", false),
+        ("http://rehearsal.example.com:8088", "true", false),
+        ("http://localhost:8088", "true", true),
+        ("http://LOCALHOST", "true", true),
+        ("http://127.0.0.1:8088/", "true", true),
+        ("http://127.1.2.3", "true", true),
+        ("http://[::1]:8088", "true", true),
+        ("https://localhost:8043", "false", true),
+        ("http://127.0.0.1.example.com", "true", false),
+        ("http://localhost.example.com", "true", false),
+        ("http://user@localhost", "true", false),
+        ("ftp://localhost", "true", false),
+    ] {
+        assert_eq!(with(url, verify), ok, "{url} ssl_verify={verify}");
+    }
+    let _ = (full, present);
+}
+
+/// The rehearsal run gets the caller pair under the rehearsal profile's names
+/// only when the install step installed the route; the production profile's
+/// tagDelete variables are cleared as before and never set.
+#[test]
+fn rehearse_run_step_passes_the_pair_for_the_rehearsal_profile_only() {
+    let text = repo_file(REHEARSE_ACTION);
+    let steps = steps_of(&text);
+    let run = step_named(&steps, "Run ign deploy projects --rehearse");
+    for line in [
+        "IGN_TAG_DELETE_ENABLED: ${{ steps.tag_delete.outputs.enabled }}",
+        "IGN_TAG_DELETE_USER: ${{ inputs.tag-delete-user }}",
+        "IGN_TAG_DELETE_PASSWORD: ${{ inputs.tag-delete-password }}",
+    ] {
+        assert!(run.contains(line), "{line}");
+    }
+    let code = code_of(&run_block(run).expect("a script"));
+    let cleared = code
+        .find("done < <(compgen -v IGNITION_TAG_DELETE_ || true)")
+        .expect("the pair is cleared");
+    let set = code
+        .find("if [ \"${IGN_TAG_DELETE_ENABLED:-}\" = true ]; then")
+        .expect("the pair is set");
+    assert!(cleared < set, "cleared first, then set");
+    for line in [
+        "export \"IGNITION_TAG_DELETE_USER_$(upper \"$IGN_REHEARSAL_PROFILE\")=$IGN_TAG_DELETE_USER\"",
+        "export \"IGNITION_TAG_DELETE_PASSWORD_$(upper \"$IGN_REHEARSAL_PROFILE\")=$IGN_TAG_DELETE_PASSWORD\"",
+        "unset IGN_TAG_DELETE_USER IGN_TAG_DELETE_PASSWORD",
+    ] {
+        assert!(code.contains(line), "{line}");
+    }
+    assert!(!code.contains("IGNITION_TAG_DELETE_USER_$(upper \"$IGN_MASTER_PROFILE\")"));
+    assert!(!code.contains("IGNITION_TAG_DELETE_PASSWORD_$(upper \"$IGN_MASTER_PROFILE\")"));
 }
 
 /// I5: the check, rehearse and apply actions take `allow-downgrade`, exactly
