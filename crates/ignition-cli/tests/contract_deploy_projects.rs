@@ -5143,6 +5143,161 @@ fn rehearse_action_runs_ign_rehearse() {
     );
 }
 
+/// The script of the apply action's report step, run with node in a fake
+/// github-script context, for `exit_code` (unset when `None`) and the start
+/// marker; returns `(outcome, run_id, headline)`.
+#[cfg(unix)]
+fn apply_report(
+    exit: Option<&str>,
+    started: bool,
+    staged_run_id: &str,
+) -> (String, String, String) {
+    let text = repo_file(APPLY_ACTION);
+    let at = text
+        .find("// >>> body:apply-report")
+        .expect("the report body");
+    let end = text.find("// <<< body:apply-report").expect("its end");
+    let body: String = text[at..end]
+        .lines()
+        .map(|l| l.strip_prefix("          ").unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = dir.path().join("ign-out");
+    std::fs::create_dir_all(&out).expect("mkdir");
+    if started {
+        std::fs::write(out.join(".apply-start"), "").expect("marker");
+    }
+    let harness = format!(
+        "const outputs = {{}}; let failed = '';\n\
+         const core = {{ setOutput: (k, v) => {{ outputs[k] = v; }}, setFailed: (m) => {{ failed = m; }}, warning: () => {{}},\n\
+           summary: {{ addRaw: () => ({{ write: async () => {{}} }}) }} }};\n\
+         const context = {{ serverUrl: 'https://example.test', repo: {{ owner: 'o', repo: 'r' }}, runId: 1 }};\n\
+         (async () => {{\n{body}\n}})().then(() => console.log(JSON.stringify({{ outputs, failed }})));\n"
+    );
+    let script = dir.path().join("report.js");
+    std::fs::write(&script, harness).expect("script");
+    let mut cmd = std::process::Command::new("node");
+    cmd.arg(&script)
+        .env("RUNNER_TEMP", dir.path())
+        .env("IGN_ENV", "prod")
+        .env("IGN_RELEASE", "v1.4.0")
+        .env("IGN_DESIGNERS_TIMEOUT", "600")
+        .env("IGN_ARTIFACT", "a")
+        .env("IGN_STAGED_RUN_ID", staged_run_id);
+    match exit {
+        Some(e) => cmd.env("IGN_EXIT", e),
+        None => cmd.env_remove("IGN_EXIT"),
+    };
+    let done = cmd.output().expect("node");
+    assert!(
+        done.status.success(),
+        "{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    let v: Value = serde_json::from_slice(&done.stdout).expect("json");
+    (
+        v["outputs"]["outcome"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        v["outputs"]["run_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        v["failed"].as_str().unwrap_or_default().to_string(),
+    )
+}
+
+/// I1: an apply whose ign step did not return is split on the start marker:
+/// `not_started` (no marker: nothing was written, no run id) or
+/// `not_finished` (ign started), whose `run_id` is the single run directory
+/// the stage step found newer than the marker, ready for `--rollback-run`.
+/// A staged id that is not a run id is never offered.
+#[cfg(unix)]
+#[test]
+fn apply_action_splits_an_interrupted_apply_on_the_start_marker() {
+    let id = "20261015T142233Z-a1b2c3";
+    let (kind, run, headline) = apply_report(None, false, "");
+    assert_eq!(
+        (kind.as_str(), run.as_str()),
+        ("not_started", ""),
+        "{headline}"
+    );
+    assert!(headline.contains("nothing was written"), "{headline}");
+    // a stray staged id without the marker is not this apply's
+    let (kind, run, _) = apply_report(None, false, id);
+    assert_eq!((kind.as_str(), run.as_str()), ("not_started", ""));
+    let (kind, run, headline) = apply_report(Some(""), true, id);
+    assert_eq!(
+        (kind.as_str(), run.as_str()),
+        ("not_finished", id),
+        "{headline}"
+    );
+    assert!(
+        headline.contains(&format!("--rollback-run {id}")) && headline.contains("do not re-run"),
+        "{headline}"
+    );
+    let (kind, run, headline) = apply_report(None, true, "");
+    assert_eq!(
+        (kind.as_str(), run.as_str()),
+        ("not_finished", ""),
+        "{headline}"
+    );
+    assert!(
+        headline.contains("no run directory was found"),
+        "{headline}"
+    );
+    let (_, run, _) = apply_report(None, true, "../../x\n::error::y");
+    assert_eq!(run, "");
+}
+
+/// I1: the stage step names the run directory, the report step reads it, the
+/// outputs describe both outcomes, and so does the README.
+#[test]
+fn apply_action_names_the_interrupted_run() {
+    let text = repo_file(APPLY_ACTION);
+    assert!(!text.contains("'not_run'"), "the old outcome is gone");
+    let steps = steps_of(&text);
+    let stage = step_named(&steps, "Stage deploy records");
+    assert!(stage.contains("id: stage"), "{stage}");
+    let code = code_of(&run_block(stage).expect("a script"));
+    assert!(
+        code.contains("if [ \"${#run_ids[@]}\" -eq 1 ] && [[ \"${run_ids[0]}\" =~ $id_re ]]; then")
+            && code.contains("echo \"run_id=${run_ids[0]}\" >> \"$GITHUB_OUTPUT\""),
+        "{code}"
+    );
+    let report = step_named(&steps, "Report apply");
+    assert!(report.contains("IGN_STAGED_RUN_ID: ${{ steps.stage.outputs.run_id }}"));
+    for name in ["outcome", "run_id"] {
+        let out = text
+            .split("\noutputs:\n")
+            .nth(1)
+            .and_then(|t| t.split(&format!("  {name}:\n")).nth(1))
+            .and_then(|t| t.lines().next())
+            .unwrap_or_default()
+            .to_string();
+        assert!(out.contains("not_finished"), "{name}: {out}");
+    }
+    let readme = repo_file("README.md");
+    let at = readme
+        .find("the apply action\noutputs `outcome` and `run_id`")
+        .expect("the apply outputs paragraph");
+    let para = &readme[at..at + readme[at..].find("\n\n").expect("ends")];
+    for needle in ["`not_started`", "`not_finished`", "`--rollback-run`"] {
+        assert!(para.contains(needle), "the README lacks {needle}: {para}");
+    }
+    // The rehearse action splits its headline the same way.
+    let rehearse = repo_file(REHEARSE_ACTION);
+    assert!(rehearse.contains("fs.existsSync(path.join(outDir, '.rehearse-start'))"));
+    for needle in [
+        "did not start (not_started)",
+        "did not finish (not_finished)",
+    ] {
+        assert!(rehearse.contains(needle), "{needle}");
+    }
+}
+
 /// I5: the check, rehearse and apply actions take `allow-downgrade`, exactly
 /// `true` or `false` and `false` by default, and pass `--allow-downgrade` to
 /// ign only for `true`; anything else stops the job before ign runs. The

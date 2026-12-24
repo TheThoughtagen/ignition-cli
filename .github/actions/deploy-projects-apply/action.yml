@@ -108,10 +108,10 @@ inputs:
 
 outputs:
   outcome:
-    description: Classified outcome of the apply (created, imported, recorded, skipped, applied, imported_unverified, tags_rolled_back, rolled_back, applied_backup_unsynced, git_restore_failed, git_work_refused, git_sync_hazard_refused, rehearsal_required, rehearsal_stale, rollback_failed, and so on).
+    description: Classified outcome of the apply (created, imported, recorded, skipped, applied, imported_unverified, tags_rolled_back, rolled_back, applied_backup_unsynced, git_restore_failed, git_work_refused, git_sync_hazard_refused, rehearsal_required, rehearsal_stale, rollback_failed, and so on). not_started when the job stopped before ign ran (nothing was written); not_finished when ign started and the job was cancelled or killed before it returned (the gateway may be partly changed; run_id names the run to undo).
     value: ${{ steps.report.outputs.outcome }}
   run_id:
-    description: ign run id of the apply (empty when no run directory was written).
+    description: ign run id of the apply, from its envelope; for not_finished, the single run directory written after ign started (pass it to the rollback action as run-id). Empty when no run directory was written.
     value: ${{ steps.report.outputs.run_id }}
 
 runs:
@@ -696,6 +696,7 @@ runs:
         # <<< body:run-apply
 
     - name: Stage deploy records
+      id: stage
       if: always()
       shell: bash
       env:
@@ -711,17 +712,28 @@ runs:
         mkdir -p "$art"
         marker="$out/.apply-start"
         base="project/$IGN_REPO_DIR/.ign/deploy"
+        # RunId::generate_at in crates/ignition-core/src/deploy/apply/run_store.rs mints every
+        # run id: six lowercase hex characters after the timestamp.
+        id_re='^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$'
+        run_ids=()
         if [ -f "$marker" ] && [ -d "$base" ]; then
           while IFS= read -r d; do
             if [ -L "$d" ]; then continue; fi
             gw="$(basename "$(dirname "$d")")"
             id="$(basename "$d")"
+            run_ids+=("$id")
             dest="$art/$gw/$id"
             mkdir -p "$dest"
             for f in run.json result.json events.ndjson; do
               if [ -f "$d/$f" ] && [ ! -L "$d/$f" ]; then cp "$d/$f" "$dest/$f"; fi
             done
           done < <(find "$base" -mindepth 2 -maxdepth 2 -type d -newer "$marker")
+        fi
+        # The run directory this apply wrote: the single one newer than the start marker.
+        # The report names it when ign did not return, so an interrupted run can be undone
+        # with --rollback-run.
+        if [ "${#run_ids[@]}" -eq 1 ] && [[ "${run_ids[0]}" =~ $id_re ]]; then
+          echo "run_id=${run_ids[0]}" >> "$GITHUB_OUTPUT"
         fi
         for f in projects.stdout.json projects.stderr.json; do
           if [ -f "$out/$f" ] && [ ! -L "$out/$f" ]; then cp "$out/$f" "$art/$f"; fi
@@ -752,6 +764,7 @@ runs:
         IGN_ENV: ${{ inputs.env }}
         IGN_RELEASE: ${{ inputs.release }}
         IGN_EXIT: ${{ steps.run.outputs.exit_code }}
+        IGN_STAGED_RUN_ID: ${{ steps.stage.outputs.run_id }}
         IGN_DESIGNERS_TIMEOUT: ${{ inputs.designers-timeout }}
         IGN_ARTIFACT: ${{ steps.artifact.outputs.name || format('ign-deploy-projects-{0}-{1}-{2}', inputs.env, github.run_id, github.run_attempt) }}
       with:
@@ -777,6 +790,9 @@ runs:
             try { return JSON.parse(lines.slice(i).join('\n')); } catch (e) { return null; }
           };
           const list = (v) => (Array.isArray(v) ? v : []);
+          // RunId::generate_at in crates/ignition-core/src/deploy/apply/run_store.rs mints
+          // every run id: six lowercase hex characters after the timestamp.
+          const idRe = /^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$/;
           // A value that came out of ign's JSON (a save path, a reason) is untrusted
           // data: kept as a string, never passed to a shell or into a run: block, and
           // flattened to one capped line so it cannot add markdown or log commands.
@@ -800,7 +816,13 @@ runs:
             const result = (ok, kind, headline, details) => ({ ok, kind, headline, details: details || [], data });
 
             if (exitRaw === '' || !/^[0-9]+$/.test(exitRaw)) {
-              return result(false, 'not_run', prefix + ' did not finish (the run step was cancelled or failed before ign returned); check the gateway before re-running', []);
+              // Split on the start marker the run step touches right before ign runs.
+              if (!o.started) {
+                return result(false, 'not_started', prefix + ' did not start: a step before ign failed or was cancelled (see the job log), so nothing was written; fix that and run the workflow again', []);
+              }
+              const rid = idRe.test(str(o.stagedRunId)) ? str(o.stagedRunId) : '';
+              return Object.assign(result(false, 'not_finished', prefix + ' did not finish: ign started and the run step was cancelled or killed before ign returned, so the gateway may be partly changed; do not re-run this workflow; ' +
+                (rid ? 'check the gateway, then undo run ' + rid + ' with the rollback action (ign deploy projects --env ' + o.envName + ' --rollback-run ' + rid + ')' : 'no run directory was found, so check the gateway and the host journal by hand'), []), { runId: rid });
             }
             const exit = Number(exitRaw);
             const done = ['created', 'imported', 'recorded', 'skipped', 'applied'];
@@ -997,8 +1019,10 @@ runs:
           };
 
           const envName = str(env.IGN_ENV);
+          const started = fs.existsSync(path.join(outDir, '.apply-start'));
           const r = classify(env.IGN_EXIT, readOut('projects.stdout.json'), readOut('projects.stderr.json'), {
             envName, release: str(env.IGN_RELEASE), timeout: str(env.IGN_DESIGNERS_TIMEOUT),
+            started, stagedRunId: str(env.IGN_STAGED_RUN_ID),
           });
           const runUrl = context.serverUrl + '/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.runId;
           const d = r.data || {};

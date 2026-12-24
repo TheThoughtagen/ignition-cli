@@ -773,6 +773,8 @@ runs:
           // The stage step's outcome. A stage that refused or failed removed its staging
           // directory and nothing was uploaded: no green verdict and no id are offered then.
           const staged = str(env.IGN_STAGE) === 'success';
+          // The marker the run step touches right before ign runs.
+          const started = fs.existsSync(path.join(outDir, '.rehearse-start'));
           const so = parseEnvelope(readOut('rehearse.stdout.json'));
           const se = parseEnvelope(readOut('rehearse.stderr.json'));
           // A rehearsal that ran to a defined end is a success envelope, green or red; the
@@ -814,8 +816,10 @@ runs:
               'staging the rehearsal record failed, so nothing was uploaded and no rehearsal id is offered';
           } else if (green) {
             headline = prefix + ' is green but its record is not in the artifact at deploy/<gateway>/rehearsals/' + id + '.json; the apply cannot use it';
+          } else if ((exitRaw === '' || !/^[0-9]+$/.test(exitRaw)) && !started) {
+            headline = prefix + ' did not start (not_started): a step before ign failed or was cancelled (see the job log); nothing was rehearsed and no gateway was written';
           } else if (exitRaw === '' || !/^[0-9]+$/.test(exitRaw)) {
-            headline = prefix + ' did not finish (the run step was cancelled or failed before ign returned); the production gateway was not written';
+            headline = prefix + ' did not finish (not_finished): ign started and the run step was cancelled or killed before it returned; the production gateway was not written, and the rehearsal gateway may be partly changed: rehearse again before an apply';
           } else if (err) {
             headline = prefix + ' failed (exit ' + exitRaw + ', ' + str(err.code) + '); the production gateway was not written';
             if (err.message) details.push(str(err.message));

@@ -7279,7 +7279,15 @@ outputs `outcome` and `run_id`. `outcome` is one of `created`, `imported`,
 verdicts; the job fails), `rollback_failed` (the job fails), or a refusal
 such as `tag_removal_refused`, `tags_hash_missing`, `destructive_refused`,
 `git_work_refused`, `git_sync_hazard_refused`, `rehearsal_required`,
-`rehearsal_stale`, `hash_mismatch` or `plan_stale`.
+`rehearsal_stale`, `hash_mismatch` or `plan_stale`. When the `ign` step did
+not return, the outcome is split on the marker the step touches right before
+`ign` runs: `not_started` (a step before `ign` failed or was cancelled; nothing
+was written and `run_id` is empty) or `not_finished` (`ign` started and the job
+was cancelled or killed; the gateway may be partly changed, so do not re-run).
+For `not_finished`, `run_id` is the single run directory written after the
+marker, the run to undo with the rollback action (`--rollback-run`); it is
+empty when there is not exactly one. The rehearse action's headline makes the
+same split.
 
 **Rehearsing before the apply.** The `deploy-projects-rehearse` action runs
 `ign deploy projects --env <env> --release <release> --rehearse <rehearsal-env>
