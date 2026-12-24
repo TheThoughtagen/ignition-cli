@@ -118,6 +118,7 @@ runs:
   using: composite
   steps:
     - name: Check the check-job handoff and the apply inputs
+      id: state
       shell: bash
       env:
         IGN_ARTIFACT_SHA256: ${{ inputs.artifact-sha256 }}
@@ -136,6 +137,20 @@ runs:
       run: |
         # >>> body:apply-handoff
         set -euo pipefail
+        # >>> shared:reset-state
+        # A self-hosted runner keeps its files between runs, and one job can run this
+        # action more than once. Before any check that can fail, remove what an earlier
+        # invocation left below RUNNER_TEMP (ign's envelopes, the start marker, the
+        # staged artifact) and mint this invocation's nonce: the run step writes it into
+        # the start marker, and the stage and report steps trust a marker only when it
+        # holds that nonce. GITHUB_ACTION is not part of it: it names each step, not the
+        # invocation.
+        root="$RUNNER_TEMP"
+        if [ "$RUNNER_OS" = "Windows" ]; then root="$(cygpath -u "$RUNNER_TEMP")"; fi
+        rm -rf -- "$root/ign-out" "$root/ign-artifacts"
+        nonce="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+        echo "nonce=$nonce" >> "$GITHUB_OUTPUT"
+        # <<< shared:reset-state
         fail() { echo "::error::$*"; exit 1; }
         [[ "$IGN_ARTIFACT_SHA256" =~ ^[0-9a-f]{64}$ ]] \
           || fail "the artifact-sha256 input is not the 64 lowercase hex artifact_sha256 output of the check job; nothing was applied"
@@ -472,6 +487,7 @@ runs:
       id: run
       shell: bash
       env:
+        IGN_STATE_NONCE: ${{ steps.state.outputs.nonce }}
         GIT_CONFIG_COUNT: '1'
         GIT_CONFIG_KEY_0: core.autocrlf
         GIT_CONFIG_VALUE_0: 'false'
@@ -680,7 +696,8 @@ runs:
           rehearsal_args=(--rehearsal "$IGN_REHEARSAL_ID")
           echo "rehearsal: $IGN_REHEARSAL_ID"
         fi
-        touch "$out/.apply-start"
+        [ -n "${IGN_STATE_NONCE:-}" ] || fail "the state step minted no nonce; ign was not run"
+        printf '%s\n' "$IGN_STATE_NONCE" > "$out/.apply-start"
         set +e
         "$IGN_BIN" deploy projects --env "$IGN_ENV" --release "$IGN_RELEASE" \
           --repo "$repo" "${targets_args[@]}" \
@@ -700,6 +717,8 @@ runs:
       if: always()
       shell: bash
       env:
+        IGN_STATE_NONCE: ${{ steps.state.outputs.nonce }}
+        IGN_RUN_OUTCOME: ${{ steps.run.outcome }}
         IGN_REPO_DIR: ${{ inputs.repo-dir }}
       run: |
         # >>> body:stage
@@ -711,12 +730,22 @@ runs:
         rm -rf "$art"
         mkdir -p "$art"
         marker="$out/.apply-start"
+        # >>> shared:trust-marker
+        # The marker counts only when the run step of this invocation wrote it: it holds
+        # this invocation's nonce and the run step was not skipped. A marker an earlier
+        # invocation left behind never makes its run directories this run's.
+        started=false
+        if [ "${IGN_RUN_OUTCOME:-}" != skipped ] && [ -n "${IGN_STATE_NONCE:-}" ] \
+          && [ -f "$marker" ] && [ ! -L "$marker" ] && [ "$(cat -- "$marker")" = "$IGN_STATE_NONCE" ]; then
+          started=true
+        fi
+        # <<< shared:trust-marker
         base="project/$IGN_REPO_DIR/.ign/deploy"
         # RunId::generate_at in crates/ignition-core/src/deploy/apply/run_store.rs mints every
         # run id: six lowercase hex characters after the timestamp.
         id_re='^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$'
         run_ids=()
-        if [ -f "$marker" ] && [ -d "$base" ]; then
+        if [ "$started" = true ] && [ -d "$base" ]; then
           while IFS= read -r d; do
             if [ -L "$d" ]; then continue; fi
             gw="$(basename "$(dirname "$d")")"
@@ -761,6 +790,8 @@ runs:
       if: always()
       uses: actions/github-script@v9
       env:
+        IGN_STATE_NONCE: ${{ steps.state.outputs.nonce }}
+        IGN_RUN_OUTCOME: ${{ steps.run.outcome }}
         IGN_ENV: ${{ inputs.env }}
         IGN_RELEASE: ${{ inputs.release }}
         IGN_EXIT: ${{ steps.run.outputs.exit_code }}
@@ -1019,7 +1050,22 @@ runs:
           };
 
           const envName = str(env.IGN_ENV);
-          const started = fs.existsSync(path.join(outDir, '.apply-start'));
+          // >>> shared:trust-marker-js
+          // The start marker counts only when the run step of this invocation wrote it:
+          // it holds this invocation's nonce and the run step was not skipped.
+          const startedBy = (name) => {
+            const nonce = String(env.IGN_STATE_NONCE || '');
+            if (nonce === '' || String(env.IGN_RUN_OUTCOME || '') === 'skipped') return false;
+            const file = path.join(outDir, name);
+            try {
+              if (fs.lstatSync(file).isSymbolicLink()) return false;
+              return fs.readFileSync(file, 'utf8').trim() === nonce;
+            } catch (e) {
+              return false;
+            }
+          };
+          // <<< shared:trust-marker-js
+          const started = startedBy('.apply-start');
           const r = classify(env.IGN_EXIT, readOut('projects.stdout.json'), readOut('projects.stderr.json'), {
             envName, release: str(env.IGN_RELEASE), timeout: str(env.IGN_DESIGNERS_TIMEOUT),
             started, stagedRunId: str(env.IGN_STAGED_RUN_ID),

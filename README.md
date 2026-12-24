@@ -7287,7 +7287,13 @@ was cancelled or killed; the gateway may be partly changed, so do not re-run).
 For `not_finished`, `run_id` is the single run directory written after the
 marker, the run to undo with the rollback action (`--rollback-run`); it is
 empty when there is not exactly one. The rehearse action's headline makes the
-same split.
+same split. A self-hosted runner keeps its files between runs, so the apply,
+rehearse and rollback actions each start by removing their own state below
+`RUNNER_TEMP` (`ign-out` and `ign-artifacts`) and minting a nonce for the
+invocation; the run step writes the nonce into its start marker, and the stage
+and report steps count the marker only when it holds that nonce and the run
+step was not skipped. A marker or run directory an earlier invocation left
+behind therefore never makes a run `not_finished` or names its run id.
 
 **Rehearsing before the apply.** The `deploy-projects-rehearse` action runs
 `ign deploy projects --env <env> --release <release> --rehearse <rehearsal-env>

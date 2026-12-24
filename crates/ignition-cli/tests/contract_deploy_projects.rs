@@ -4330,7 +4330,7 @@ fn apply_action_passes_the_rehearsal() {
     assert!(
         run.find("ign_dir=\"$repo/.ign\"").is_some_and(|at| at
             < run
-                .find("touch \"$out/.apply-start\"")
+                .find("printf '%s\\n' \"$IGN_STATE_NONCE\" > \"$out/.apply-start\"")
                 .expect("the start marker")),
         "the copy comes before the start marker"
     );
@@ -4878,10 +4878,16 @@ fn input_contract(text: &str, name: &str) -> Vec<String> {
 }
 
 /// A `shared:` block of an action, marker lines included: the text the
-/// actions and workflows keep byte for byte the same.
+/// actions and workflows keep byte for byte the same. Shell blocks are marked
+/// with `#`, script blocks of a github-script step with `//`.
 fn shared_block(text: &str, name: &str) -> String {
-    let open = format!("# >>> shared:{name}");
-    let close = format!("# <<< shared:{name}");
+    let lead = if text.contains(&format!("// >>> shared:{name}\n")) {
+        "//"
+    } else {
+        "#"
+    };
+    let open = format!("{lead} >>> shared:{name}");
+    let close = format!("{lead} <<< shared:{name}");
     let start = text
         .find(&open)
         .unwrap_or_else(|| panic!("no {open} marker"));
@@ -5085,7 +5091,7 @@ fn rehearse_action_runs_ign_rehearse() {
     // The marker the stage step reads is touched right before ign runs, and
     // the step ends in its exit code as an output.
     let marker = code
-        .find("touch \"$out/.rehearse-start\"")
+        .find("printf '%s\\n' \"$IGN_STATE_NONCE\" > \"$out/.rehearse-start\"")
         .expect("the start marker");
     assert!(marker < ign_at, "the marker comes before ign");
     assert!(
@@ -5143,13 +5149,18 @@ fn rehearse_action_runs_ign_rehearse() {
     );
 }
 
+/// The nonce the state step of a test invocation minted.
+#[cfg(unix)]
+const NONCE: &str = "4242-1-0123456789abcdef";
+
 /// The script of the apply action's report step, run with node in a fake
 /// github-script context, for `exit_code` (unset when `None`) and the start
 /// marker; returns `(outcome, run_id, headline)`.
 #[cfg(unix)]
 fn apply_report(
     exit: Option<&str>,
-    started: bool,
+    marker: Option<&str>,
+    run_outcome: &str,
     staged_run_id: &str,
 ) -> (String, String, String) {
     let text = repo_file(APPLY_ACTION);
@@ -5165,8 +5176,8 @@ fn apply_report(
     let dir = tempfile::tempdir().expect("tempdir");
     let out = dir.path().join("ign-out");
     std::fs::create_dir_all(&out).expect("mkdir");
-    if started {
-        std::fs::write(out.join(".apply-start"), "").expect("marker");
+    if let Some(nonce) = marker {
+        std::fs::write(out.join(".apply-start"), format!("{nonce}\n")).expect("marker");
     }
     let harness = format!(
         "const outputs = {{}}; let failed = '';\n\
@@ -5184,7 +5195,9 @@ fn apply_report(
         .env("IGN_RELEASE", "v1.4.0")
         .env("IGN_DESIGNERS_TIMEOUT", "600")
         .env("IGN_ARTIFACT", "a")
-        .env("IGN_STAGED_RUN_ID", staged_run_id);
+        .env("IGN_STAGED_RUN_ID", staged_run_id)
+        .env("IGN_STATE_NONCE", NONCE)
+        .env("IGN_RUN_OUTCOME", run_outcome);
     match exit {
         Some(e) => cmd.env("IGN_EXIT", e),
         None => cmd.env_remove("IGN_EXIT"),
@@ -5218,7 +5231,7 @@ fn apply_report(
 #[test]
 fn apply_action_splits_an_interrupted_apply_on_the_start_marker() {
     let id = "20261015T142233Z-a1b2c3";
-    let (kind, run, headline) = apply_report(None, false, "");
+    let (kind, run, headline) = apply_report(None, None, "failure", "");
     assert_eq!(
         (kind.as_str(), run.as_str()),
         ("not_started", ""),
@@ -5226,9 +5239,9 @@ fn apply_action_splits_an_interrupted_apply_on_the_start_marker() {
     );
     assert!(headline.contains("nothing was written"), "{headline}");
     // a stray staged id without the marker is not this apply's
-    let (kind, run, _) = apply_report(None, false, id);
+    let (kind, run, _) = apply_report(None, None, "failure", id);
     assert_eq!((kind.as_str(), run.as_str()), ("not_started", ""));
-    let (kind, run, headline) = apply_report(Some(""), true, id);
+    let (kind, run, headline) = apply_report(Some(""), Some(NONCE), "failure", id);
     assert_eq!(
         (kind.as_str(), run.as_str()),
         ("not_finished", id),
@@ -5238,7 +5251,7 @@ fn apply_action_splits_an_interrupted_apply_on_the_start_marker() {
         headline.contains(&format!("--rollback-run {id}")) && headline.contains("do not re-run"),
         "{headline}"
     );
-    let (kind, run, headline) = apply_report(None, true, "");
+    let (kind, run, headline) = apply_report(None, Some(NONCE), "cancelled", "");
     assert_eq!(
         (kind.as_str(), run.as_str()),
         ("not_finished", ""),
@@ -5248,8 +5261,222 @@ fn apply_action_splits_an_interrupted_apply_on_the_start_marker() {
         headline.contains("no run directory was found"),
         "{headline}"
     );
-    let (_, run, _) = apply_report(None, true, "../../x\n::error::y");
+    let (_, run, _) = apply_report(None, Some(NONCE), "failure", "../../x\n::error::y");
     assert_eq!(run, "");
+}
+
+/// Security fix: a self-hosted runner keeps its files between runs, so a
+/// start marker and a run directory an earlier invocation left behind must
+/// never make this one `not_finished` with that run's id. The report trusts
+/// the marker only when it holds this invocation's nonce and the run step was
+/// not skipped.
+#[cfg(unix)]
+#[test]
+fn apply_report_ignores_a_leftover_start_marker() {
+    let id = "20261015T142233Z-a1b2c3";
+    for (marker, outcome) in [
+        (Some("4242-1-ffffffffffffffff"), "skipped"),
+        (Some("4242-1-ffffffffffffffff"), "failure"),
+        (Some(NONCE), "skipped"),
+        (Some(""), "failure"),
+    ] {
+        let (kind, run, headline) = apply_report(None, marker, outcome, id);
+        assert_eq!(
+            (kind.as_str(), run.as_str()),
+            ("not_started", ""),
+            "{marker:?} {outcome}: {headline}"
+        );
+    }
+}
+
+/// The stage step of `action`, run with bash in `dir` (the workspace and
+/// RUNNER_TEMP), for this invocation's nonce and the run step's outcome;
+/// returns what it wrote to GITHUB_OUTPUT.
+#[cfg(unix)]
+fn run_stage_step(action: &str, step: &str, dir: &Path, run_outcome: &str) -> String {
+    let text = repo_file(action);
+    let script = run_block(step_named(&steps_of(&text), step)).expect("a script");
+    let output = dir.join("github_output");
+    std::fs::write(&output, "").expect("output");
+    let done = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(&script)
+        .current_dir(dir)
+        .env("RUNNER_TEMP", dir)
+        .env("RUNNER_OS", "Linux")
+        .env("GITHUB_OUTPUT", &output)
+        .env("IGN_REPO_DIR", ".")
+        .env("IGN_STATE_NONCE", NONCE)
+        .env("IGN_RUN_OUTCOME", run_outcome)
+        .output()
+        .expect("bash");
+    assert!(
+        done.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&done.stdout),
+        String::from_utf8_lossy(&done.stderr)
+    );
+    std::fs::read_to_string(&output).expect("output")
+}
+
+/// Security fix: the apply stage step offers no run id for a leftover marker
+/// and run directory when this invocation's run step was skipped or wrote no
+/// marker of its own; with its own marker it offers the run it wrote.
+#[cfg(unix)]
+#[test]
+fn apply_stage_ignores_a_leftover_marker_and_run_dir() {
+    let id = "20261015T142233Z-a1b2c3";
+    for (nonce, outcome, want) in [
+        ("4242-1-ffffffffffffffff", "skipped", ""),
+        ("4242-1-ffffffffffffffff", "failure", ""),
+        (NONCE, "skipped", ""),
+        (NONCE, "failure", id),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("ign-out");
+        std::fs::create_dir_all(&out).expect("mkdir");
+        let marker = out.join(".apply-start");
+        std::fs::write(&marker, format!("{nonce}\n")).expect("marker");
+        let touched = std::process::Command::new("touch")
+            .args(["-t", "202001010000"])
+            .arg(&marker)
+            .status()
+            .expect("touch");
+        assert!(touched.success());
+        let run = dir.path().join("project/.ign/deploy/gw").join(id);
+        std::fs::create_dir_all(&run).expect("mkdir");
+        std::fs::write(run.join("run.json"), "{}").expect("run.json");
+        let got = run_stage_step(APPLY_ACTION, "Stage deploy records", dir.path(), outcome);
+        let want_line = if want.is_empty() {
+            String::new()
+        } else {
+            format!("run_id={want}\n")
+        };
+        assert_eq!(got, want_line, "{nonce} {outcome}");
+        assert_eq!(
+            dir.path()
+                .join("ign-artifacts/gw")
+                .join(id)
+                .join("run.json")
+                .exists(),
+            !want.is_empty(),
+            "{nonce} {outcome}: only this invocation's run is staged"
+        );
+    }
+}
+
+/// Security fix: the apply, rehearse and rollback actions start by removing
+/// their own state (ign-out and ign-artifacts below RUNNER_TEMP) and minting a
+/// nonce, before any check that can fail; the run step writes the nonce into
+/// its start marker and refuses to run ign without one; the stage and report
+/// steps trust the marker only for that nonce and a run step that was not
+/// skipped.
+#[test]
+fn actions_reset_their_state_and_trust_only_their_own_marker() {
+    let reset = shared_block(&repo_file(APPLY_ACTION), "reset-state");
+    for (path, marker, run_name, stage_name, report_name) in [
+        (
+            APPLY_ACTION,
+            ".apply-start",
+            "Run ign deploy projects",
+            "Stage deploy records",
+            "Report apply",
+        ),
+        (
+            REHEARSE_ACTION,
+            ".rehearse-start",
+            "Run ign deploy projects --rehearse",
+            "Stage rehearsal record",
+            "Report rehearsal",
+        ),
+        (
+            ROLLBACK_ACTION,
+            ".rollback-start",
+            "Run ign deploy projects --rollback-run",
+            "Stage rollback records",
+            "Report rollback",
+        ),
+    ] {
+        let text = repo_file(path);
+        let steps = steps_of(&text);
+        let first = steps.first().expect("a first step");
+        assert!(first.contains("id: state"), "{path}: {first}");
+        assert!(!first.contains("if:"), "{path}: the state step always runs");
+        assert_eq!(shared_block(&text, "reset-state"), reset, "{path}");
+        for line in [
+            "rm -rf -- \"$root/ign-out\" \"$root/ign-artifacts\"",
+            "nonce=\"$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \\n')\"",
+            "echo \"nonce=$nonce\" >> \"$GITHUB_OUTPUT\"",
+        ] {
+            assert!(reset.contains(line), "the reset lacks {line}");
+        }
+        let code = code_of(&run_block(first).expect("a script"));
+        let removed = code.find("rm -rf -- ").expect("the reset");
+        if let Some(check) = code.find("fail ") {
+            assert!(
+                removed < check,
+                "{path}: the reset comes before every check"
+            );
+        }
+        let run = step_named(&steps, run_name);
+        assert!(
+            run.contains("IGN_STATE_NONCE: ${{ steps.state.outputs.nonce }}"),
+            "{path}"
+        );
+        let run_code = code_of(&run_block(run).expect("a script"));
+        assert!(
+            run_code.contains(&format!(
+                "printf '%s\\n' \"$IGN_STATE_NONCE\" > \"$out/{marker}\""
+            )),
+            "{path}: the marker holds the nonce"
+        );
+        assert!(
+            !run_code.contains(&format!("touch \"$out/{marker}\"")),
+            "{path}"
+        );
+        assert!(
+            run_code.contains("[ -n \"${IGN_STATE_NONCE:-}\" ] || fail"),
+            "{path}: no ign without a nonce"
+        );
+        for name in [stage_name, report_name] {
+            let step = step_named(&steps, name);
+            assert!(
+                step.contains("IGN_STATE_NONCE: ${{ steps.state.outputs.nonce }}"),
+                "{path} {name}"
+            );
+            assert!(
+                step.contains("IGN_RUN_OUTCOME: ${{ steps.run.outcome }}"),
+                "{path} {name}"
+            );
+        }
+        let stage = run_block(step_named(&steps, stage_name)).expect("a script");
+        assert!(stage.contains("# >>> shared:trust-marker"), "{path}");
+        assert_eq!(
+            shared_block(&text, "trust-marker"),
+            shared_block(&repo_file(APPLY_ACTION), "trust-marker"),
+            "{path}"
+        );
+        assert!(
+            text.contains(&format!("const started = startedBy('{marker}');")),
+            "{path}: the report trusts the marker only through startedBy"
+        );
+        assert!(
+            !text.contains(&format!("fs.existsSync(path.join(outDir, '{marker}'))")),
+            "{path}"
+        );
+        assert_eq!(
+            shared_block(&text, "trust-marker-js"),
+            shared_block(&repo_file(APPLY_ACTION), "trust-marker-js"),
+            "{path}"
+        );
+    }
+    let block = shared_block(&repo_file(APPLY_ACTION), "trust-marker");
+    for line in [
+        "if [ \"${IGN_RUN_OUTCOME:-}\" != skipped ] && [ -n \"${IGN_STATE_NONCE:-}\" ] \\",
+        "&& [ -f \"$marker\" ] && [ ! -L \"$marker\" ] && [ \"$(cat -- \"$marker\")\" = \"$IGN_STATE_NONCE\" ]; then",
+    ] {
+        assert!(block.contains(line), "the trust block lacks {line}");
+    }
 }
 
 /// I1: the stage step names the run directory, the report step reads it, the
@@ -5289,7 +5516,7 @@ fn apply_action_names_the_interrupted_run() {
     }
     // The rehearse action splits its headline the same way.
     let rehearse = repo_file(REHEARSE_ACTION);
-    assert!(rehearse.contains("fs.existsSync(path.join(outDir, '.rehearse-start'))"));
+    assert!(rehearse.contains("const started = startedBy('.rehearse-start');"));
     for needle in [
         "did not start (not_started)",
         "did not finish (not_finished)",
@@ -6219,7 +6446,7 @@ fn rollback_action_runs_rollback_run() {
     // The marker the stage step reads is touched right before ign runs, and
     // the step ends in its exit code as an output.
     let marker = code
-        .find("touch \"$out/.rollback-start\"")
+        .find("printf '%s\\n' \"$IGN_STATE_NONCE\" > \"$out/.rollback-start\"")
         .expect("the start marker");
     assert!(marker < ign_at, "the marker comes before ign");
     assert!(
