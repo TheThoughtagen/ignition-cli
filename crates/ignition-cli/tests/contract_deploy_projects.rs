@@ -5842,6 +5842,89 @@ fn apply_action_symlink_guard_fails_closed() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("could not list"));
 }
 
+/// Security fix: the copy into the project repo's `.ign/deploy` refuses a
+/// symlink (or any entry that is not a plain file or directory) already in
+/// that tree, so a link committed to the project repo cannot carry the copy
+/// outside it. A failed listing stops the job too.
+#[cfg(unix)]
+#[test]
+fn apply_action_refuses_a_symlink_in_the_repos_deploy_tree() {
+    let text = repo_file(APPLY_ACTION);
+    let run = run_block(step_named(&steps_of(&text), "Run ign deploy projects")).expect("a script");
+    let from = run.find("ign_dir=\"$repo/.ign\"").expect("the copy");
+    let to = run[from..]
+        .find("rehearsal_args=(--rehearsal")
+        .expect("the copy ends")
+        + from;
+    let copy: String = run[from..to]
+        .lines()
+        .map(|l| l.trim_start())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let script = format!(
+        "set -uo pipefail\nfail() {{ echo \"::error::$*\"; exit 1; }}\nrepo=project\nart_src=art\n{copy}\necho copied\n"
+    );
+    let id = "20261015T142233Z-a1b2c3";
+    let run_copy = |dir: &Path, path: Option<std::ffi::OsString>| {
+        let mut cmd = std::process::Command::new("bash");
+        cmd.arg("-c").arg(&script).current_dir(dir);
+        if let Some(path) = path {
+            cmd.env("PATH", path);
+        }
+        cmd.output().expect("bash")
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let art = dir.path().join("art/deploy/gw/rehearsals");
+    std::fs::create_dir_all(&art).expect("mkdir");
+    std::fs::write(art.join(format!("{id}.json")), "{\"record\":1}").expect("record");
+    let rehearsals = dir.path().join("project/.ign/deploy/gw/rehearsals");
+    std::fs::create_dir_all(&rehearsals).expect("mkdir");
+    let outside = dir.path().join("outside.txt");
+    std::fs::write(&outside, "untouched").expect("outside");
+    std::os::unix::fs::symlink(&outside, rehearsals.join(format!("{id}.json"))).expect("symlink");
+    let out = run_copy(dir.path(), None);
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success(),
+        "a symlink in the repo's tree is refused: {log}"
+    );
+    assert!(log.contains("symlink"), "{log}");
+    assert_eq!(
+        std::fs::read_to_string(&outside).expect("outside"),
+        "untouched",
+        "nothing was written through the link"
+    );
+    std::fs::remove_file(rehearsals.join(format!("{id}.json"))).expect("rm");
+    let out = run_copy(dir.path(), None);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("copied"),
+        "a clean tree is copied: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(rehearsals.join(format!("{id}.json"))).expect("copied"),
+        "{\"record\":1}"
+    );
+    use std::os::unix::fs::PermissionsExt;
+    let bin = tempfile::tempdir().expect("tempdir");
+    let stub = bin.path().join("find");
+    std::fs::write(&stub, "#!/bin/sh\necho 'find: stub failure' >&2\nexit 1\n").expect("stub");
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let mut path = std::ffi::OsString::from(bin.path());
+    if let Some(rest) = std::env::var_os("PATH") {
+        path.push(":");
+        path.push(rest);
+    }
+    let out = run_copy(dir.path(), Some(path));
+    assert!(!out.status.success(), "a failed find is refused");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("could not list"));
+}
+
 /// T3b: the rollback action's `release` input says what it is when
 /// `project-ref` is set; no verify-project step repeats the first step's
 /// 40-hex check; and the README says that a non-tag caller of

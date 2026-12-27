@@ -695,6 +695,17 @@ runs:
           if [ -L "$ign_dir" ] || [ -L "$ign_dir/deploy" ]; then
             fail "$repo/.ign or $repo/.ign/deploy is a symlink; nothing was applied"
           fi
+          # The copy writes into .ign/deploy of the project checkout: a symlink the
+          # project repo holds there would carry it outside. Fail closed, as above.
+          if [ -d "$ign_dir/deploy" ]; then
+            if ! odd="$(find "$ign_dir/deploy" ! -type d ! -type f -print)"; then
+              fail "could not list $repo/.ign/deploy; nothing was applied"
+            fi
+            if [ -n "$odd" ]; then
+              echo "$odd"
+              fail "$repo/.ign/deploy holds a symlink or another entry that is not a plain file or directory; nothing was applied"
+            fi
+          fi
           mkdir -p "$ign_dir/deploy" || fail "could not create $repo/.ign/deploy; nothing was applied"
           cp -R -- "$art_src/deploy/." "$ign_dir/deploy/" \
             || fail "could not copy the rehearsal-artifact's deploy tree into $repo/.ign/deploy; nothing was applied"
