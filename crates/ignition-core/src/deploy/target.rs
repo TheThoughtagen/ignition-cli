@@ -452,6 +452,22 @@ impl Target {
                 }
                 _ => {}
             }
+            // The read login is both ssh nodes' or neither's: with one, a
+            // read-only path would log in to one node as the read user and to
+            // the other as the deploy user. A local node has no login.
+            if let (Some(m), Some(b)) = (&master.ssh, &backup.ssh) {
+                match (m.read.is_some(), b.read.is_some()) {
+                    (true, false) => push(
+                        "nodes.backup.ssh.read: nodes.master.ssh declares a read login, so the backup must declare one too (both nodes or neither)"
+                            .to_string(),
+                    ),
+                    (false, true) => push(
+                        "nodes.master.ssh.read: nodes.backup.ssh declares a read login, so the master must declare one too (both nodes or neither)"
+                            .to_string(),
+                    ),
+                    _ => {}
+                }
+            }
         }
 
         // A rehearsal gateway (Phase 26 hardening) is one disposable node
@@ -1107,6 +1123,56 @@ mod tests {
                 .iter()
                 .any(|m| m.starts_with("nodes.master.ssh.read.home:"))
         );
+    }
+
+    /// A pair of ssh nodes declares a read login on both nodes or on
+    /// neither: with one, a read-only path would log in to one node as the
+    /// read user and to the other as the deploy user. A single node and a
+    /// local node are not affected.
+    #[test]
+    fn ssh_read_login_on_one_node_of_a_pair_is_refused() {
+        let node = |name: &str, profile: &str, host: &str, read: bool| {
+            let read = if read {
+                "      read:\n        user: reader\n        home: /home/deploy\n"
+            } else {
+                ""
+            };
+            format!(
+                "  {name}:\n    profile: {profile}\n    ssh:\n      host: {host}\n      user: deploy\n      os: linux\n      data_dir: /d\n      known_hosts: kh\n{read}"
+            )
+        };
+        let pair = |master: bool, backup: bool| {
+            format!(
+                "schema_version: 1\ngateway: g\nmode: m\nnodes:\n{}{}",
+                node("master", "a", "h1", master),
+                node("backup", "b", "h2", backup)
+            )
+        };
+        for (master, backup, needle) in [
+            (true, false, "nodes.backup.ssh.read:"),
+            (false, true, "nodes.master.ssh.read:"),
+        ] {
+            let all = messages(&pair(master, backup));
+            assert!(
+                all.iter()
+                    .any(|m| m.starts_with(needle) && m.contains("both nodes or neither")),
+                "{master} {backup}: {all:?}"
+            );
+        }
+        for (master, backup) in [(true, true), (false, false)] {
+            Target::parse("targets/x.yaml", pair(master, backup).as_bytes())
+                .unwrap_or_else(|e| panic!("{master} {backup}: {e}"));
+        }
+        let single = format!(
+            "schema_version: 1\ngateway: g\nmode: m\nnodes:\n{}",
+            node("master", "a", "h1", true)
+        );
+        Target::parse("targets/x.yaml", single.as_bytes()).expect("a single node");
+        let local_backup = format!(
+            "schema_version: 1\ngateway: g\nmode: m\nnodes:\n{}  backup:\n    profile: b\n    local:\n      data_dir: /d2\n",
+            node("master", "a", "h1", true)
+        );
+        Target::parse("targets/x.yaml", local_backup.as_bytes()).expect("a local backup");
     }
 
     /// The bad `exclude_tag_providers` entries of P1 and P2, each with the
