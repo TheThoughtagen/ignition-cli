@@ -7475,6 +7475,15 @@ fn rollback_action_never_uploads_a_refused_staging_dir() {
         "the trap is set before the directory is created"
     );
 
+    // A failed stage is a warning after a verified undo: without
+    // continue-on-error the failed step fails the composite action whatever
+    // the report returns. The step's outcome stays `failure`, so the upload
+    // guard and the report's warning still see it.
+    assert!(
+        stage.contains("\n      continue-on-error: true\n"),
+        "the stage step does not fail the action: {stage}"
+    );
+
     let upload = step_named(&steps, "Upload rollback records");
     assert!(
         upload.contains("\n      if: always() && steps.stage.outcome == 'success'\n"),

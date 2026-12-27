@@ -601,6 +601,9 @@ runs:
     - name: Stage rollback records
       id: stage
       if: always()
+      # A failed stage is a warning after a verified undo, never a red job; its
+      # outcome stays failure for the upload guard and the report.
+      continue-on-error: true
       shell: bash
       env:
         IGN_STATE_NONCE: ${{ steps.state.outputs.nonce }}
