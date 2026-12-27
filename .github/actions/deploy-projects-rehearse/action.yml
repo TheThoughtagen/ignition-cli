@@ -863,8 +863,12 @@ runs:
         art="$root/ign-artifacts"
         # A refusal, a failed copy, anything that makes this step exit non-zero removes
         # the staging directory first: what is left on disk is never a partial artifact.
-        trap 'rc=$?; if [ "$rc" -ne 0 ]; then rm -rf "$art"; fi' EXIT
-        rm -rf "$art"
+        # Each listing goes to a file outside the staging directory and is read only
+        # after find succeeded: a find that fails stops the step instead of staging an
+        # artifact from a short list.
+        list="$root/ign-stage-list"
+        trap 'rc=$?; rm -f "$list"; if [ "$rc" -ne 0 ]; then rm -rf "$art"; fi' EXIT
+        rm -rf "$art" "$list"
         mkdir -p "$art"
         marker="$out/.rehearse-start"
         # >>> shared:trust-marker
@@ -882,18 +886,22 @@ runs:
         run_dir=""
         if [ "$started" = true ] && [ -d "$base" ] && [ ! -L "$base" ]; then
           records=()
+          find "$base" -mindepth 3 -maxdepth 3 -type f -path '*/rehearsals/*' -newer "$marker" -print0 > "$list" \
+            || fail "refusing to upload: could not list the rehearsal records below $base"
           while IFS= read -r -d '' f; do
             records+=("$f")
-          done < <(find "$base" -mindepth 3 -maxdepth 3 -type f -path '*/rehearsals/*' -newer "$marker" -print0)
+          done < "$list"
           if [ "${#records[@]}" -gt 1 ]; then
             printf '%s\n' "${records[@]}"
             fail "refusing to upload: the rehearsal left more than one record"
           fi
           if [ "${#records[@]}" -eq 1 ]; then record="${records[0]}"; fi
           dirs=()
+          find "$base" -mindepth 2 -maxdepth 2 -type d ! -name rehearsals -newer "$marker" -print0 > "$list" \
+            || fail "refusing to upload: could not list the run directories below $base"
           while IFS= read -r -d '' d; do
             dirs+=("$d")
-          done < <(find "$base" -mindepth 2 -maxdepth 2 -type d ! -name rehearsals -newer "$marker" -print0)
+          done < "$list"
           if [ "${#dirs[@]}" -gt 1 ]; then
             printf '%s\n' "${dirs[@]}"
             fail "refusing to upload: the rehearsal left more than one run directory"
@@ -922,7 +930,10 @@ runs:
         for f in rehearse.stdout.json rehearse.stderr.json; do
           if [ -f "$out/$f" ] && [ ! -L "$out/$f" ]; then cp "$out/$f" "$art/$f"; fi
         done
-        bad="$(find "$art" -mindepth 1 ! -type d ! -type f -print)"
+        bad="$(find "$art" -mindepth 1 ! -type d ! -type f -print)" \
+          || fail "refusing to upload: could not list the artifact staging directory"
+        find "$art" -mindepth 1 -type f -print0 > "$list" \
+          || fail "refusing to upload: could not list the artifact staging directory"
         while IFS= read -r -d '' f; do
           rel="${f#"$art"/}"
           case "$rel" in
@@ -931,7 +942,7 @@ runs:
               if ! [[ "$rel" =~ $rec_re ]]; then bad="$bad"$'\n'"$rel"; fi
               ;;
           esac
-        done < <(find "$art" -mindepth 1 -type f -print0)
+        done < "$list"
         if [ -n "$bad" ]; then
           echo "::error::refusing to upload: unexpected entries in the artifact staging directory"
           echo "$bad"

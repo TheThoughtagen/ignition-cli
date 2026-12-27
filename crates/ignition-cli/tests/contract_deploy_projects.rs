@@ -6929,6 +6929,129 @@ fn rehearse_action_uploads_only_the_record_and_run_files() {
     );
 }
 
+/// A listing of the rehearsal's record or run directory (or the undo's run
+/// directory) that fails stops the stage step, so no artifact is staged from
+/// an incomplete listing; the staging directory is removed. A stub find on PATH fails only the listings
+/// that look for this run's entries (`-newer`).
+#[cfg(unix)]
+#[test]
+fn rehearse_and_rollback_stage_fail_on_a_failed_listing() {
+    use std::os::unix::fs::PermissionsExt;
+    let id = "20261015T142233Z-a1b2c3";
+    let real_find = ["/usr/bin/find", "/bin/find"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .expect("a find");
+    for (action, step, marker_name, rehearse, fail_listing) in [
+        (
+            REHEARSE_ACTION,
+            "Stage rehearsal record",
+            ".rehearse-start",
+            true,
+            false,
+        ),
+        (
+            REHEARSE_ACTION,
+            "Stage rehearsal record",
+            ".rehearse-start",
+            true,
+            true,
+        ),
+        (
+            ROLLBACK_ACTION,
+            "Stage rollback records",
+            ".rollback-start",
+            false,
+            false,
+        ),
+        (
+            ROLLBACK_ACTION,
+            "Stage rollback records",
+            ".rollback-start",
+            false,
+            true,
+        ),
+    ] {
+        let text = repo_file(action);
+        let script = run_block(step_named(&steps_of(&text), step)).expect("a script");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_dir = dir.path().join("ign-out");
+        std::fs::create_dir_all(&out_dir).expect("mkdir");
+        let marker = out_dir.join(marker_name);
+        std::fs::write(&marker, format!("{NONCE}\n")).expect("marker");
+        let touched = std::process::Command::new("touch")
+            .args(["-t", "202001010000"])
+            .arg(&marker)
+            .status()
+            .expect("touch");
+        assert!(touched.success());
+        let gw = dir.path().join("project/sub/.ign/deploy/gw");
+        let staged = if rehearse {
+            let rehearsals = gw.join("rehearsals");
+            std::fs::create_dir_all(&rehearsals).expect("mkdir");
+            std::fs::write(rehearsals.join(format!("{id}.json")), "{}").expect("record");
+            dir.path()
+                .join("ign-artifacts/deploy/gw/rehearsals")
+                .join(format!("{id}.json"))
+        } else {
+            std::fs::create_dir_all(gw.join(id)).expect("mkdir");
+            std::fs::write(gw.join(id).join("run.json"), "{}").expect("run.json");
+            dir.path().join("ign-artifacts/rollback-run/run.json")
+        };
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("mkdir");
+        let stub = bin.join("find");
+        let body = if fail_listing {
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *\" -newer \"*) echo 'find: stub failure' >&2; exit 1 ;; esac\nexec {real_find} \"$@\"\n"
+            )
+        } else {
+            format!("#!/bin/sh\nexec {real_find} \"$@\"\n")
+        };
+        std::fs::write(&stub, body).expect("stub");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mut path = std::ffi::OsString::from(&bin);
+        if let Some(rest) = std::env::var_os("PATH") {
+            path.push(":");
+            path.push(rest);
+        }
+        let output = dir.path().join("github_output");
+        std::fs::write(&output, "").expect("output");
+        let done = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .current_dir(dir.path())
+            .env("PATH", path)
+            .env("RUNNER_TEMP", dir.path())
+            .env("RUNNER_OS", "Linux")
+            .env("GITHUB_OUTPUT", &output)
+            .env("IGN_REPO_DIR", "sub")
+            .env("IGN_STATE_NONCE", NONCE)
+            .env("IGN_RUN_OUTCOME", "success")
+            .output()
+            .expect("bash");
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&done.stdout),
+            String::from_utf8_lossy(&done.stderr)
+        );
+        if fail_listing {
+            assert!(
+                !done.status.success(),
+                "{action}: a failed listing stops the stage: {log}"
+            );
+            assert!(log.contains("could not list"), "{action}: {log}");
+            assert!(
+                !dir.path().join("ign-artifacts").exists(),
+                "the staging directory is removed"
+            );
+        } else {
+            assert!(done.status.success(), "{action}: {log}");
+            assert!(staged.exists(), "{action}: the record is staged: {log}");
+        }
+    }
+}
+
 /// A refused or failed stage never becomes an artifact. The stage step has an
 /// id; the upload runs only when that step succeeded (and on every other
 /// outcome of the ign step, a red rehearsal included); the stage step removes
@@ -6948,7 +7071,7 @@ fn rehearse_action_never_uploads_a_refused_staging_dir() {
         .find("art=\"$root/ign-artifacts\"")
         .expect("the staging directory");
     let trap = code
-        .find("trap 'rc=$?; if [ \"$rc\" -ne 0 ]; then rm -rf \"$art\"; fi' EXIT")
+        .find("trap 'rc=$?; rm -f \"$list\"; if [ \"$rc\" -ne 0 ]; then rm -rf \"$art\"; fi' EXIT")
         .expect("the stage step removes its staging directory when it fails");
     let first_use = code
         .find("mkdir -p \"$art\"")
@@ -7698,7 +7821,7 @@ fn rollback_action_never_uploads_a_refused_staging_dir() {
         .find("art=\"$root/ign-artifacts\"")
         .expect("the staging directory");
     let trap = code
-        .find("trap 'rc=$?; if [ \"$rc\" -ne 0 ]; then rm -rf \"$art\"; fi' EXIT")
+        .find("trap 'rc=$?; rm -f \"$list\"; if [ \"$rc\" -ne 0 ]; then rm -rf \"$art\"; fi' EXIT")
         .expect("the stage step removes its staging directory when it fails");
     let first_use = code
         .find("mkdir -p \"$art\"")
