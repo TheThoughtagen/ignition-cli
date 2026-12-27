@@ -5905,8 +5905,41 @@ fn actions_refuse_cleartext_http_to_a_remote_gateway() {
     }
     let readme = repo_file("README.md");
     assert!(
-        readme.contains("A gateway URL given to any of the four actions must be `https`"),
+        readme.contains("A gateway URL given to any of the four actions, or to the `deploy-plan` and\n`deploy-apply` workflows, must be `https`"),
         "the README states the transport rule"
+    );
+}
+
+/// The deploy-plan and deploy-apply workflows write the same config as the
+/// actions, so they hold gateway URLs to the same transport rule: their
+/// `write-config` and `url-ok` blocks match the apply action's line for line
+/// (indentation aside). The deploy-apply stage step reads no listing through
+/// process substitution, where a failed find would go unnoticed.
+#[test]
+fn workflows_hold_gateway_urls_to_the_actions_rule() {
+    let dedent = |block: String| -> Vec<String> {
+        block.lines().map(|l| l.trim_start().to_string()).collect()
+    };
+    let action = repo_file(APPLY_ACTION);
+    for path in [
+        ".github/workflows/deploy-plan.yml",
+        ".github/workflows/deploy-apply.yml",
+    ] {
+        let text = repo_file(path);
+        for name in ["url-ok", "write-config"] {
+            assert_eq!(
+                dedent(shared_block(&text, name)),
+                dedent(shared_block(&action, name)),
+                "{path}: shared:{name}"
+            );
+        }
+    }
+    let apply = repo_file(".github/workflows/deploy-apply.yml");
+    let at = apply.find("# >>> body:stage").expect("the stage body");
+    let end = apply.find("# <<< body:stage").expect("its end");
+    assert!(
+        !apply[at..end].contains("<(find"),
+        "the stage step lists through a file, not process substitution"
     );
 }
 
@@ -7167,49 +7200,45 @@ fn rehearse_action_uploads_only_the_record_and_run_files() {
     );
 }
 
-/// A listing of the rehearsal's record or run directory (or the undo's run
-/// directory) that fails stops the stage step, so no artifact is staged from
+/// A listing of the rehearsal's record or run directory (or the undo's or the
+/// apply's run directory) that fails stops the stage step, so no artifact is staged from
 /// an incomplete listing; the staging directory is removed. A stub find on PATH fails only the listings
 /// that look for this run's entries (`-newer`).
 #[cfg(unix)]
 #[test]
-fn rehearse_and_rollback_stage_fail_on_a_failed_listing() {
+fn stage_steps_fail_on_a_failed_listing() {
     use std::os::unix::fs::PermissionsExt;
     let id = "20261015T142233Z-a1b2c3";
     let real_find = ["/usr/bin/find", "/bin/find"]
         .into_iter()
         .find(|p| Path::new(p).exists())
         .expect("a find");
-    for (action, step, marker_name, rehearse, fail_listing) in [
+    let rows = [
         (
             REHEARSE_ACTION,
             "Stage rehearsal record",
             ".rehearse-start",
             true,
-            false,
-        ),
-        (
-            REHEARSE_ACTION,
-            "Stage rehearsal record",
-            ".rehearse-start",
-            true,
-            true,
+            format!("ign-artifacts/deploy/gw/rehearsals/{id}.json"),
         ),
         (
             ROLLBACK_ACTION,
             "Stage rollback records",
             ".rollback-start",
             false,
-            false,
+            "ign-artifacts/rollback-run/run.json".to_string(),
         ),
         (
-            ROLLBACK_ACTION,
-            "Stage rollback records",
-            ".rollback-start",
+            APPLY_ACTION,
+            "Stage deploy records",
+            ".apply-start",
             false,
-            true,
+            format!("ign-artifacts/gw/{id}/run.json"),
         ),
-    ] {
+    ];
+    for ((action, step, marker_name, rehearse, staged_rel), fail_listing) in
+        rows.iter().flat_map(|row| [(row, false), (row, true)])
+    {
         let text = repo_file(action);
         let script = run_block(step_named(&steps_of(&text), step)).expect("a script");
         let dir = tempfile::tempdir().expect("tempdir");
@@ -7224,18 +7253,15 @@ fn rehearse_and_rollback_stage_fail_on_a_failed_listing() {
             .expect("touch");
         assert!(touched.success());
         let gw = dir.path().join("project/sub/.ign/deploy/gw");
-        let staged = if rehearse {
+        if *rehearse {
             let rehearsals = gw.join("rehearsals");
             std::fs::create_dir_all(&rehearsals).expect("mkdir");
             std::fs::write(rehearsals.join(format!("{id}.json")), "{}").expect("record");
-            dir.path()
-                .join("ign-artifacts/deploy/gw/rehearsals")
-                .join(format!("{id}.json"))
         } else {
             std::fs::create_dir_all(gw.join(id)).expect("mkdir");
             std::fs::write(gw.join(id).join("run.json"), "{}").expect("run.json");
-            dir.path().join("ign-artifacts/rollback-run/run.json")
-        };
+        }
+        let staged = dir.path().join(staged_rel);
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).expect("mkdir");
         let stub = bin.join("find");

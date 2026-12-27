@@ -786,7 +786,12 @@ runs:
         if [ "$RUNNER_OS" = "Windows" ]; then root="$(cygpath -u "$RUNNER_TEMP")"; fi
         out="$root/ign-out"
         art="$root/ign-artifacts"
-        rm -rf "$art"
+        # The run-directory listing goes to a file outside the staging directory and is
+        # read only after find succeeded: a find that fails stops the step, and the
+        # staging directory is removed, instead of staging records from a short list.
+        list="$root/ign-stage-list"
+        trap 'rc=$?; rm -f "$list"; if [ "$rc" -ne 0 ]; then rm -rf "$art"; fi' EXIT
+        rm -rf "$art" "$list"
         mkdir -p "$art"
         marker="$out/.apply-start"
         # >>> shared:trust-marker
@@ -805,6 +810,10 @@ runs:
         id_re='^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$'
         run_ids=()
         if [ "$started" = true ] && [ -d "$base" ]; then
+          if ! find "$base" -mindepth 2 -maxdepth 2 -type d -newer "$marker" > "$list"; then
+            echo "::error::refusing to upload: could not list the run directories below $base"
+            exit 1
+          fi
           while IFS= read -r d; do
             if [ -L "$d" ]; then continue; fi
             gw="$(basename "$(dirname "$d")")"
@@ -815,7 +824,7 @@ runs:
             for f in run.json result.json events.ndjson; do
               if [ -f "$d/$f" ] && [ ! -L "$d/$f" ]; then cp "$d/$f" "$dest/$f"; fi
             done
-          done < <(find "$base" -mindepth 2 -maxdepth 2 -type d -newer "$marker")
+          done < "$list"
         fi
         # The run directory this apply wrote: the single one newer than the start marker.
         # The report names it when ign did not return, so an interrupted run can be undone
