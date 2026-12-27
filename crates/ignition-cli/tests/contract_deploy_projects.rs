@@ -5544,6 +5544,37 @@ fn apply_action_names_the_interrupted_run() {
     }
 }
 
+/// The rehearse action's `not_started` headline does not say that no gateway
+/// was written when the tagDelete install ran first: `webdev deploy` can
+/// succeed and the status read after it fail, which skips the rehearsal with
+/// the rehearsal gateway already changed. The report reads the install step's
+/// outcome and says so; the production gateway is never written either way.
+#[test]
+fn rehearse_not_started_names_the_tag_delete_install() {
+    let text = repo_file(REHEARSE_ACTION);
+    let steps = steps_of(&text);
+    let report = step_named(&steps, "Report rehearsal");
+    for line in [
+        "IGN_TAG_DELETE_OUTCOME: ${{ steps.tag_delete.outcome }}",
+        "IGN_TAG_DELETE_ENABLED: ${{ steps.tag_delete.outputs.enabled }}",
+    ] {
+        assert!(report.contains(line), "the report lacks {line}");
+    }
+    let headline = report
+        .lines()
+        .find(|l| l.contains("did not start (not_started)"))
+        .expect("the not_started headline");
+    assert!(!headline.contains("no gateway was written"), "{headline}");
+    assert!(
+        headline.contains("the production gateway was not written"),
+        "{headline}"
+    );
+    assert!(
+        report.contains("the tagDelete install may already have changed the rehearsal gateway"),
+        "{report}"
+    );
+}
+
 /// The four deploy-projects actions, as `(path, text)`.
 fn all_project_actions() -> [(&'static str, String); 4] {
     [

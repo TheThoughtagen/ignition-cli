@@ -937,6 +937,8 @@ runs:
         IGN_EXIT: ${{ steps.run.outputs.exit_code }}
         IGN_STAGE: ${{ steps.stage.outcome }}
         IGN_ARTIFACT: ${{ steps.artifact.outputs.name }}
+        IGN_TAG_DELETE_OUTCOME: ${{ steps.tag_delete.outcome }}
+        IGN_TAG_DELETE_ENABLED: ${{ steps.tag_delete.outputs.enabled }}
       with:
         script: |
           // >>> body:rehearse-report
@@ -1042,7 +1044,12 @@ runs:
           } else if (green) {
             headline = prefix + ' is green but its record is not in the artifact at deploy/<gateway>/rehearsals/' + id + '.json; the apply cannot use it';
           } else if ((exitRaw === '' || !/^[0-9]+$/.test(exitRaw)) && !started) {
-            headline = prefix + ' did not start (not_started): a step before ign failed or was cancelled (see the job log); nothing was rehearsed and no gateway was written';
+            // The tagDelete install runs before ign and writes the rehearsal gateway: a
+            // status read that fails after a good webdev deploy leaves it changed.
+            const tdOutcome = str(env.IGN_TAG_DELETE_OUTCOME);
+            const tdTouched = tdOutcome === 'failure' || (tdOutcome === 'success' && str(env.IGN_TAG_DELETE_ENABLED) === 'true');
+            headline = prefix + ' did not start (not_started): a step before ign failed or was cancelled (see the job log); nothing was rehearsed and the production gateway was not written' +
+              (tdTouched ? '; the tagDelete install may already have changed the rehearsal gateway' : ', nor was the rehearsal gateway');
           } else if (exitRaw === '' || !/^[0-9]+$/.test(exitRaw)) {
             headline = prefix + ' did not finish (not_finished): ign started and the run step was cancelled or killed before it returned; the production gateway was not written, and the rehearsal gateway may be partly changed: rehearse again before an apply';
           } else if (err) {
