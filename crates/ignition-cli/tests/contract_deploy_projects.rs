@@ -5842,6 +5842,71 @@ fn apply_action_symlink_guard_fails_closed() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("could not list"));
 }
 
+/// The apply's first step clears ign-out and ign-artifacts below RUNNER_TEMP,
+/// where the rehearse action stages its artifact. A rehearsal-artifact at or
+/// below either is refused with that reason, not reported missing after the
+/// reset deleted it; one elsewhere below RUNNER_TEMP passes untouched.
+#[cfg(unix)]
+#[test]
+fn apply_action_refuses_a_rehearsal_artifact_its_reset_clears() {
+    let text = repo_file(APPLY_ACTION);
+    let script = run_block(steps_of(&text).first().expect("a first step")).expect("a script");
+    let id = "20261015T142233Z-a1b2c3";
+    let run_state = |dir: &Path, artifact: &str| {
+        let output = dir.join("github_output");
+        std::fs::write(&output, "").expect("output");
+        let mut cmd = std::process::Command::new("bash");
+        cmd.arg("-c")
+            .arg(&script)
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("RUNNER_TEMP", dir)
+            .env("RUNNER_OS", "Linux")
+            .env("GITHUB_OUTPUT", &output)
+            .env("GITHUB_RUN_ID", "4242")
+            .env("GITHUB_RUN_ATTEMPT", "1")
+            .env("IGN_ARTIFACT_SHA256", "a".repeat(64))
+            .env("IGN_CHECKED_TARGETS_SHA", "b".repeat(40))
+            .env("IGN_MASTER_TOKEN", "t")
+            .env("IGN_ALLOW_DOWNGRADE", "false")
+            .env("IGN_REHEARSAL_ID", id)
+            .env("IGN_REHEARSAL_ARTIFACT", artifact);
+        for var in [
+            "IGN_TAGS_SHA256",
+            "IGN_BACKUP_PROFILE",
+            "IGN_BACKUP_URL",
+            "IGN_BACKUP_TOKEN",
+            "IGN_SSH_KEY",
+            "IGN_SSH_KEY_ENV",
+            "IGN_PROJECT_REF",
+        ] {
+            cmd.env(var, "");
+        }
+        cmd.output().expect("bash")
+    };
+    for (rel, refused) in [
+        ("ign-artifacts", true),
+        ("ign-out/sub", true),
+        ("rehearsal", false),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let record = dir.path().join(rel).join("deploy/gw/rehearsals");
+        std::fs::create_dir_all(&record).expect("mkdir");
+        std::fs::write(record.join(format!("{id}.json")), "{}").expect("record");
+        let artifact = dir.path().join(rel);
+        let out = run_state(dir.path(), artifact.to_str().expect("utf-8"));
+        let log = String::from_utf8_lossy(&out.stdout).to_string();
+        if refused {
+            assert!(!out.status.success(), "{rel}: {log}");
+            assert!(log.contains("clears"), "{rel}: {log}");
+        } else {
+            assert!(out.status.success(), "{rel}: {log}");
+            assert!(record.join(format!("{id}.json")).exists(), "{rel}");
+        }
+    }
+}
+
 /// Security fix: the copy into the project repo's `.ign/deploy` refuses a
 /// symlink (or any entry that is not a plain file or directory) already in
 /// that tree, so a link committed to the project repo cannot carry the copy

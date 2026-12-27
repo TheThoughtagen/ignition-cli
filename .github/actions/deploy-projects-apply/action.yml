@@ -136,6 +136,24 @@ runs:
       run: |
         # >>> body:apply-handoff
         set -euo pipefail
+        # The reset below clears ign-out and ign-artifacts below RUNNER_TEMP, where the
+        # rehearse action stages its artifact. A rehearsal-artifact at or below either
+        # would be gone before the run step reads it: note that here, refuse it below.
+        art_cleared=""
+        if [ -n "$IGN_REHEARSAL_ARTIFACT" ]; then
+          art_tmp="$RUNNER_TEMP"
+          art_in="$IGN_REHEARSAL_ARTIFACT"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            art_tmp="$(cygpath -u "$art_tmp")"
+            art_in="$(cygpath -u "$art_in")"
+          fi
+          if art_tmp="$(cd -- "$art_tmp" 2> /dev/null && pwd -P)" \
+            && art_in="$(cd -- "$art_in" 2> /dev/null && pwd -P)"; then
+            case "$art_in/" in
+              "$art_tmp/ign-out/"*|"$art_tmp/ign-artifacts/"*) art_cleared=yes ;;
+            esac
+          fi
+        fi
         # >>> shared:reset-state
         # A self-hosted runner keeps its files between runs, and one job can run this
         # action more than once. Before any check that can fail, remove what an earlier
@@ -174,6 +192,9 @@ runs:
         if [ -n "$IGN_REHEARSAL_ID" ] || [ -n "$IGN_REHEARSAL_ARTIFACT" ]; then
           if [ -z "$IGN_REHEARSAL_ID" ] || [ -z "$IGN_REHEARSAL_ARTIFACT" ]; then
             fail "rehearsal-id and rehearsal-artifact must be given together; nothing was applied"
+          fi
+          if [ -n "$art_cleared" ]; then
+            fail "rehearsal-artifact is at or below runner.temp/ign-artifacts or runner.temp/ign-out, which this action clears before it starts (the rehearse action stages its artifact there); download or copy the rehearsal artifact to another directory, such as runner.temp/rehearsal, and pass that; nothing was applied"
           fi
           # RunId::generate_at in crates/ignition-core/src/deploy/apply/run_store.rs mints every
           # rehearsal id: format "{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}Z-" then three random
