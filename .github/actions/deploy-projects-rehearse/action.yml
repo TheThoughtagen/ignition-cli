@@ -543,6 +543,11 @@ runs:
         IGN_TAG_DELETE_USER_SOURCE: ${{ inputs.tag-delete-user-source }}
         IGN_TAG_DELETE_ROLE: ${{ inputs.tag-delete-role }}
         IGN_REPO_DIR: ${{ inputs.repo-dir }}
+        IGN_ENV: ${{ inputs.env }}
+        IGN_RELEASE: ${{ inputs.release }}
+        IGN_REHEARSAL_ENV: ${{ inputs.rehearsal-env }}
+        IGN_MASTER_PROFILE: ${{ inputs.master-profile }}
+        IGN_MASTER_TOKEN: ${{ inputs.check-token }}
         IGN_REHEARSAL_PROFILE: ${{ inputs.rehearsal-profile }}
         IGN_REHEARSAL_URL: ${{ inputs.rehearsal-url }}
         IGN_REHEARSAL_SSL_VERIFY: ${{ inputs.rehearsal-ssl-verify }}
@@ -552,8 +557,11 @@ runs:
         # With the tag-delete inputs, ign webdev deploy --with-tag-delete installs the
         # tagDelete route on the REHEARSAL profile, so the rehearsal can delete the tags a
         # release removes; ign stores the route secret in this run's config. Without
-        # them nothing happens. Only the rehearsal profile's token and caller pair reach
-        # ign here; env's profile is never given a tagDelete pair.
+        # them nothing happens. Before the install, ign runs the rehearsal's safety
+        # checks alone, so a gateway the rehearsal would refuse is never written. Only
+        # the rehearsal profile's token and caller pair reach the install; env's
+        # profile is never given a tagDelete pair, and its read-only check token goes
+        # to the checks alone.
         set -uo pipefail
         fail() { echo "::error::$*"; exit 1; }
         upper() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | tr -c 'A-Z0-9' '_'; }
@@ -646,14 +654,45 @@ runs:
         done < <(compgen -v IGNITION_TAG_DELETE_ || true)
         suffix="$(upper "$IGN_REHEARSAL_PROFILE")"
         export "IGNITION_TOKEN_$suffix=$IGN_REHEARSAL_TOKEN"
-        export "IGNITION_TAG_DELETE_USER_$suffix=$user"
-        export "IGNITION_TAG_DELETE_PASSWORD_$suffix=$password"
-        unset IGN_TAG_DELETE_USER IGN_TAG_DELETE_PASSWORD IGN_REHEARSAL_TOKEN user password
+        unset IGN_REHEARSAL_TOKEN
         root="$RUNNER_TEMP"
         if [ "$RUNNER_OS" = "Windows" ]; then root="$(cygpath -u "$RUNNER_TEMP")"; fi
         td_out="$root/ign-tag-delete"
         rm -rf -- "$td_out"
         mkdir -p "$td_out"
+        # >>> rehearsal-guard
+        # The rehearsal's safety checks, before anything is written to the rehearsal
+        # gateway: its target declares rehearsal: true and shares no gateway, name,
+        # profile or URL with env's, and its gateway reports the declared name and the
+        # redundancy role Independent (ign deploy projects --rehearse --check: GET
+        # requests only, no host login). env is read with the read-only check token,
+        # which is unset again before the install.
+        [[ "${IGN_RELEASE:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$ ]] \
+          || fail "release must be a tag such as v1.4.0"
+        [ -n "${IGN_MASTER_PROFILE:-}" ] && [ -n "${IGN_MASTER_TOKEN:-}" ] \
+          || fail "the check-token input is empty or master-profile is not set; the rehearsal's checks read env with the read-only token"
+        master_suffix="$(upper "$IGN_MASTER_PROFILE")"
+        [ "$master_suffix" != "$suffix" ] \
+          || fail "master-profile and rehearsal-profile map to the same IGNITION_TOKEN_ variable"
+        if [ -z "${IGN_TARGETS_DIR:-}" ] || [ ! -d "$IGN_TARGETS_DIR" ] || [ -L "$IGN_TARGETS_DIR" ]; then
+          fail "the targets checkout has no folder at targets-dir"
+        fi
+        export "IGNITION_TOKEN_$master_suffix=$IGN_MASTER_TOKEN"
+        unset IGN_MASTER_TOKEN
+        if ! "$IGN_BIN" deploy projects --env "$IGN_ENV" --release "$IGN_RELEASE" \
+          --repo "project/$IGN_REPO_DIR" --targets "$IGN_TARGETS_DIR" \
+          --rehearse "$IGN_REHEARSAL_ENV" --check --json \
+          > "$td_out/guard.stdout.json" 2> "$td_out/guard.stderr.json"; then
+          # ign's error envelope names no secret, credential or token.
+          cat "$td_out/guard.stderr.json"
+          fail "ign refused the rehearsal target or its gateway; the tagDelete route was not installed and nothing was written"
+        fi
+        unset "IGNITION_TOKEN_$master_suffix"
+        echo "rehearsal target checked: $(tr -d '\r\n' < "$td_out/guard.stdout.json")"
+        # <<< rehearsal-guard
+        export "IGNITION_TAG_DELETE_USER_$suffix=$user"
+        export "IGNITION_TAG_DELETE_PASSWORD_$suffix=$password"
+        unset IGN_TAG_DELETE_USER IGN_TAG_DELETE_PASSWORD user password
         if ! "$IGN_BIN" --profile "$IGN_REHEARSAL_PROFILE" webdev deploy --with-tag-delete \
           "${repo_args[@]}" --tag-delete-user-source "$IGN_TAG_DELETE_USER_SOURCE" \
           --tag-delete-role "$IGN_TAG_DELETE_ROLE" --json \

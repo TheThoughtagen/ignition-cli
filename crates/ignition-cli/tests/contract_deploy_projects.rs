@@ -5106,13 +5106,19 @@ fn rehearse_action_runs_ign_rehearse() {
     );
 
     // Tokens: each input is read once, in the environment of this step, and
-    // becomes IGNITION_TOKEN_<UPPER(profile)> for ign alone. The rehearsal
-    // token is read once more, by the tagDelete install step, which talks to
-    // the rehearsal gateway only.
+    // becomes IGNITION_TOKEN_<UPPER(profile)> for ign alone. Both are read
+    // once more by the tagDelete install step: the check token for the
+    // rehearsal's read-only safety checks before the install, the rehearsal
+    // token for the install on the rehearsal gateway.
     assert_eq!(
         text.matches("inputs.check-token").count(),
-        1,
-        "check-token is used once"
+        2,
+        "check-token is used twice"
+    );
+    assert!(
+        step_named(&steps_of(&text), TAG_DELETE_STEP)
+            .contains("IGN_MASTER_TOKEN: ${{ inputs.check-token }}"),
+        "the second use is the safety checks before the tagDelete install"
     );
     assert_eq!(
         text.matches("inputs.rehearsal-token").count(),
@@ -6104,10 +6110,22 @@ struct TagDeleteStepRun {
 /// that records its calls and answers `webdev status` with `status_body`.
 #[cfg(unix)]
 fn run_tag_delete_step(inputs: &[(&str, &str)], status_body: &str) -> TagDeleteStepRun {
+    run_tag_delete_step_with(inputs, status_body, false)
+}
+
+/// [`run_tag_delete_step`], with the fake ign refusing the rehearsal's
+/// safety checks (`deploy projects --rehearse --check`) when `guard_refuses`.
+#[cfg(unix)]
+fn run_tag_delete_step_with(
+    inputs: &[(&str, &str)],
+    status_body: &str,
+    guard_refuses: bool,
+) -> TagDeleteStepRun {
     let text = repo_file(REHEARSE_ACTION);
     let script = run_block(step_named(&steps_of(&text), TAG_DELETE_STEP)).expect("a script");
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir_all(dir.path().join("project/sub")).expect("mkdir");
+    std::fs::create_dir_all(dir.path().join("targets/targets")).expect("mkdir");
     let calls = dir.path().join("calls");
     let status = dir.path().join("status.json");
     std::fs::write(&status, status_body).expect("status body");
@@ -6118,9 +6136,12 @@ fn run_tag_delete_step(inputs: &[(&str, &str)], status_body: &str) -> TagDeleteS
             "#!/usr/bin/env bash\n\
              printf 'ARGS %s\\n' \"$*\" >> '{calls}'\n\
              env | grep '^IGNITION_' | sort >> '{calls}'\n\
-             case \"$*\" in *'webdev status'*) cat '{status}' ;; *) echo '{{\"ok\":true}}' ;; esac\n",
+             case \"$*\" in *'webdev status'*) cat '{status}' ;; \
+             *'--rehearse'*) if [ {refuse} = yes ]; then echo '{{\"ok\":false,\"error\":{{\"code\":\"rehearsal_target_invalid\"}}}}' >&2; exit 2; fi; echo '{{\"ok\":true}}' ;; \
+             *) echo '{{\"ok\":true}}' ;; esac\n",
             calls = calls.display(),
-            status = status.display()
+            status = status.display(),
+            refuse = if guard_refuses { "yes" } else { "no" }
         ),
     )
     .expect("fake ign");
@@ -6140,6 +6161,11 @@ fn run_tag_delete_step(inputs: &[(&str, &str)], status_body: &str) -> TagDeleteS
         .env("GITHUB_OUTPUT", &output)
         .env("IGN_BIN", &fake)
         .env("IGN_REPO_DIR", "sub")
+        .env("IGN_ENV", "prod")
+        .env("IGN_RELEASE", "v1.0.0")
+        .env("IGN_REHEARSAL_ENV", "rig")
+        .env("IGN_TARGETS_DIR", dir.path().join("targets"))
+        .env("IGN_MASTER_TOKEN", "check-token")
         .env("IGN_MASTER_PROFILE", "prod")
         .env("IGN_REHEARSAL_PROFILE", "rig-a")
         .env("IGN_REHEARSAL_URL", "https://rehearsal.example.com:8043")
@@ -6294,23 +6320,59 @@ fn rehearse_tag_delete_step_installs_on_the_rehearsal_profile_only() {
     let run = run_tag_delete_step(&full, present);
     assert!(run.ok, "{}", run.log);
     assert_eq!(run.output, "enabled=true\n");
-    let calls: Vec<&str> = run.calls.lines().collect();
-    let args: Vec<&str> = calls
-        .iter()
-        .copied()
-        .filter(|l| l.starts_with("ARGS "))
-        .collect();
+    // one group per call: its ARGS line, then the IGNITION_ variables it saw
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for line in run.calls.lines() {
+        match line.strip_prefix("ARGS ") {
+            Some(args) => groups.push((args.to_string(), Vec::new())),
+            None => groups
+                .last_mut()
+                .expect("an ARGS line first")
+                .1
+                .push(line.to_string()),
+        }
+    }
+    let targets = run.calls.lines().next().unwrap_or_default();
+    let targets = targets
+        .split(" --targets ")
+        .nth(1)
+        .and_then(|t| t.split(' ').next())
+        .unwrap_or_default()
+        .to_string();
+    let args: Vec<&str> = groups.iter().map(|(a, _)| a.as_str()).collect();
     assert_eq!(
         args,
         [
-            "ARGS --profile rig-a webdev deploy --with-tag-delete --tag-delete-repo project/sub --tag-delete-user-source default --tag-delete-role Tag Deleter --json",
-            "ARGS --profile rig-a webdev status --json",
-        ]
+            format!(
+                "deploy projects --env prod --release v1.0.0 --repo project/sub --targets {targets} --rehearse rig --check --json"
+            )
+            .as_str(),
+            "--profile rig-a webdev deploy --with-tag-delete --tag-delete-repo project/sub --tag-delete-user-source default --tag-delete-role Tag Deleter --json",
+            "--profile rig-a webdev status --json",
+        ],
+        "the rehearsal's safety checks run before the install"
     );
-    let env: Vec<&str> = calls
+    assert!(targets.ends_with("/targets"), "{targets}");
+    // the checks read both gateways with the read-only check token and the
+    // rehearsal token; no tagDelete pair rides them
+    let guard_env = &groups[0].1;
+    for want in [
+        "IGNITION_TOKEN_PROD=check-token",
+        "IGNITION_TOKEN_RIG_A=rig-token",
+    ] {
+        assert!(guard_env.iter().any(|l| l == want), "{want}: {guard_env:?}");
+    }
+    assert!(
+        guard_env
+            .iter()
+            .all(|l| l.starts_with("IGNITION_TOKEN_PROD=check-token")
+                || l.starts_with("IGNITION_TOKEN_RIG_A=")
+                || l.starts_with("IGNITION_CLI_CONFIG=")),
+        "the checks see the two tokens only: {guard_env:?}"
+    );
+    let env: Vec<&str> = groups[1..]
         .iter()
-        .copied()
-        .filter(|l| !l.starts_with("ARGS "))
+        .flat_map(|(_, env)| env.iter().map(String::as_str))
         .collect();
     for want in [
         "IGNITION_TAG_DELETE_PASSWORD_RIG_A=Pw-fake-Z9",
@@ -6359,6 +6421,31 @@ fn rehearse_tag_delete_step_installs_on_the_rehearsal_profile_only() {
         let run = run_tag_delete_step(&full, body);
         assert!(!run.ok, "{body}");
     }
+}
+
+/// The rehearsal's safety checks run before the install: when ign refuses
+/// the rehearsal target or its gateway, the step stops before webdev deploy,
+/// so nothing is written to that gateway.
+#[cfg(unix)]
+#[test]
+fn rehearse_tag_delete_step_checks_the_rehearsal_gateway_first() {
+    let full = [
+        ("tag-delete-user", "deployer"),
+        ("tag-delete-password", "Pw-fake-Z9"),
+        ("tag-delete-user-source", "default"),
+        ("tag-delete-role", "Deployer"),
+    ];
+    let run = run_tag_delete_step_with(&full, "", true);
+    assert!(!run.ok, "{}", run.log);
+    let args: Vec<&str> = run
+        .calls
+        .lines()
+        .filter(|l| l.starts_with("ARGS "))
+        .collect();
+    assert_eq!(args.len(), 1, "only the checks ran: {args:?}");
+    assert!(args[0].contains("--rehearse rig --check"), "{args:?}");
+    assert!(run.log.contains("rehearsal_target_invalid"), "{}", run.log);
+    assert!(!run.output.contains("enabled=true"), "{}", run.output);
 }
 
 /// The transport rule ign holds the caller pair to: https, or http to a
@@ -6506,6 +6593,141 @@ fn actions_pass_allow_downgrade() {
             "{table} lacks allow-downgrade"
         );
     }
+}
+
+/// `--rehearse <R> --check` runs only the rehearsal target's checks and both
+/// gateways' identity reads, with GET requests alone, and stops: what the
+/// rehearse action runs before it installs anything on the rehearsal
+/// gateway. A target that is not a rehearsal target is refused before either
+/// gateway is contacted; a gateway that reports another name or a redundancy
+/// role other than Independent is refused after the reads, with nothing
+/// written anywhere.
+#[tokio::test]
+async fn rehearse_check_runs_the_rehearsal_guards_only() {
+    let env_server = MockServer::start().await;
+    let rig_server = MockServer::start().await;
+    let redundancy = |role: &str| {
+        json!({"role": role, "activityLevel": "Active", "peerConnected": false,
+               "hasConfigAccess": true, "syncPending": false, "failoverPending": false})
+    };
+    let run_with = |fx: &Fixture, env_uri: &str, rig_uri: &str| {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "active = \"dev\"\n\n[profiles.dev]\nurl = \"{env_uri}\"\nauth = {{ token_env = \"IGNITION_TOKEN\" }}\n\n[profiles.rig]\nurl = \"{rig_uri}\"\nauth = {{ token_env = \"IGNITION_TOKEN\" }}\n"
+            ),
+        )
+        .expect("config");
+        let mut args = check_args(fx, "dev");
+        args.extend(["--rehearse".to_string(), "rig".to_string()]);
+        let out = assert_cmd::Command::cargo_bin("ign")
+            .expect("ign")
+            .env("IGNITION_CLI_CONFIG", &config)
+            .env("IGNITION_TOKEN", "mock:name-key")
+            .env_remove("IGNITION_URL")
+            .env_remove("IGNITION_PROFILE")
+            .env_remove("IGNITION_JSON")
+            .args(&args)
+            .output()
+            .expect("spawn ign");
+        drop(dir);
+        out
+    };
+    let put_rig = |fx: &Fixture, rehearsal: bool| {
+        let rig_data = fx.data.parent().expect("scratch").join("rig-data");
+        std::fs::create_dir_all(&rig_data).expect("rig data");
+        put(
+            &fx.targets,
+            "targets/rig.yaml",
+            format!(
+                "schema_version: 1\ngateway: riggw\nmode: dev\n{}nodes:\n  master:\n    profile: rig\n    gateway_name: rig-gw\n    local:\n      data_dir: '{}'\n",
+                if rehearsal { "rehearsal: true\n" } else { "" },
+                rig_data.display()
+            )
+            .as_bytes(),
+        );
+    };
+
+    // green: both gateways read, nothing else
+    let fx = fixture();
+    put_rig(&fx, true);
+    mount_gateway_name(&env_server, "capgw", 1).await;
+    mount_gateway_name(&rig_server, "rig-gw", 1).await;
+    Mock::given(method("GET"))
+        .and(path("/data/api/v1/redundancy"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(redundancy("Independent")))
+        .with_priority(1)
+        .mount(&rig_server)
+        .await;
+    let out = run_with(&fx, &env_server.uri(), &rig_server.uri());
+    let data = data_of(&out);
+    assert_eq!(data["rehearsal_env"], "rig", "{data}");
+    assert_eq!(data["gateway_name"], "rig-gw", "{data}");
+    assert_eq!(data["target_file"], "targets/rig.yaml", "{data}");
+    for server in [&env_server, &rig_server] {
+        let requests = methods(server).await;
+        assert!(!requests.is_empty());
+        assert_only_gets(&requests);
+    }
+    let rig_requests = methods(&rig_server).await;
+    assert!(
+        rig_requests
+            .iter()
+            .all(|(_, p)| p.contains("gateway-info") || p.contains("redundancy")),
+        "only the identity reads: {rig_requests:?}"
+    );
+
+    // a target without `rehearsal: true` is refused before any request
+    let env_server = MockServer::start().await;
+    let rig_server = MockServer::start().await;
+    let fx = fixture();
+    put_rig(&fx, false);
+    let out = run_with(&fx, &env_server.uri(), &rig_server.uri());
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(error_of(&out)["error"]["code"], "rehearsal_target_invalid");
+    assert!(
+        methods(&rig_server).await.is_empty(),
+        "the rig was not contacted"
+    );
+    assert!(
+        methods(&env_server).await.is_empty(),
+        "env was not contacted"
+    );
+
+    // a node of a pair is refused after the reads
+    let env_server = MockServer::start().await;
+    let rig_server = MockServer::start().await;
+    let fx = fixture();
+    put_rig(&fx, true);
+    mount_gateway_name(&env_server, "capgw", 1).await;
+    mount_gateway_name(&rig_server, "rig-gw", 1).await;
+    Mock::given(method("GET"))
+        .and(path("/data/api/v1/redundancy"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(redundancy("Master")))
+        .with_priority(1)
+        .mount(&rig_server)
+        .await;
+    let out = run_with(&fx, &env_server.uri(), &rig_server.uri());
+    assert_eq!(out.status.code(), Some(2));
+    let err = error_of(&out);
+    assert_eq!(err["error"]["code"], "rehearsal_target_invalid");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Independent"),
+        "{err}"
+    );
+    assert_only_gets(&methods(&rig_server).await);
+    assert!(
+        methods(&env_server)
+            .await
+            .iter()
+            .all(|(verb, _)| verb == "GET"),
+        "env is only read"
+    );
 }
 
 /// I5: `--rehearse` accepts `--allow-downgrade`, so a downgrade can be

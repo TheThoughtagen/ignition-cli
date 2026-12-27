@@ -499,21 +499,22 @@ pub fn check_rehearsal_target(
 /// declares and the redundancy role `Independent`, and `<ENV>`'s master
 /// another name. Reads only.
 async fn check_reported_names(
-    rehearsal: &RehearsalTarget<'_>,
+    file: &str,
+    rehearsal: &Target,
+    rehearsal_gateway: &dyn ProjectGateway,
     env_gateway: &dyn ProjectGateway,
 ) -> Result<(), CoreError> {
     let invalid = |reason: String| CoreError::RehearsalTargetInvalid {
-        file: rehearsal.target_file.clone(),
+        file: file.to_string(),
         reason,
     };
     let declared = rehearsal
-        .target
         .nodes
         .master
         .gateway_name
         .clone()
         .unwrap_or_default();
-    let reported = rehearsal.surfaces.gateway.gateway_name().await?;
+    let reported = rehearsal_gateway.gateway_name().await?;
     if reported.as_deref() != Some(declared.as_str()) {
         return Err(invalid(format!(
             "the gateway its profile reaches reports the name {}, not the declared {declared}",
@@ -523,7 +524,7 @@ async fn check_reported_names(
     // A node of a redundant pair (the production backup reached by another
     // address included) never reports `Independent`: only a standalone
     // gateway is seeded.
-    let role = rehearsal.surfaces.gateway.redundancy_role().await?;
+    let role = rehearsal_gateway.redundancy_role().await?;
     if role.as_deref() != Some("Independent") {
         return Err(invalid(format!(
             "the gateway its profile reaches reports the redundancy role {}, not Independent; \
@@ -541,6 +542,41 @@ async fn check_reported_names(
         )));
     }
     Ok(())
+}
+
+/// The rehearsal's safety checks alone (`deploy projects --rehearse <R>
+/// --check`): [`check_rehearsal_target`] over the target files, then the
+/// names and role both gateways report. GET requests only, no host login and
+/// no plan. The rehearse action runs it before it writes anything to the
+/// rehearsal gateway, such as the tagDelete route.
+pub async fn check_rehearsal_gateways(
+    env: &Target,
+    env_urls: &[String],
+    file: &str,
+    rehearsal: &Target,
+    url: &str,
+    rehearsal_gateway: &dyn ProjectGateway,
+    env_gateway: &dyn ProjectGateway,
+) -> Result<(), CoreError> {
+    check_rehearsal_target(env, env_urls, file, rehearsal, url)?;
+    check_reported_names(file, rehearsal, rehearsal_gateway, env_gateway).await
+}
+
+/// What `deploy projects --rehearse <R> --check` proved: the rehearsal
+/// target passed its checks and its gateway reports the declared name and
+/// the role `Independent`. Nothing was written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RehearsalTargetChecked {
+    /// `--env`: the environment that would be rehearsed.
+    pub env: String,
+    /// `--rehearse`: the rehearsal target's environment name.
+    pub rehearsal_env: String,
+    /// Its target file below the targets root.
+    pub target_file: String,
+    /// Its `gateway` directory name.
+    pub gateway: String,
+    /// The name its gateway reports, the one it declares.
+    pub gateway_name: String,
 }
 
 /// `loaded` with the rehearsal target in place of `<ENV>`'s.
@@ -573,7 +609,13 @@ pub async fn deploy_projects_rehearse_prepare(
         &rehearsal.target,
         &rehearsal.url,
     )?;
-    check_reported_names(rehearsal, surfaces.gateway).await?;
+    check_reported_names(
+        &rehearsal.target_file,
+        &rehearsal.target,
+        rehearsal.surfaces.gateway,
+        surfaces.gateway,
+    )
+    .await?;
     // The production gateway may hold a module-managed `.git`: the git gates
     // report here and never refuse (GITDEP-10). A transport failure still
     // refuses, and the rehearsal never builds a git writer.

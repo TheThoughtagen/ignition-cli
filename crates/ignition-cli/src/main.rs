@@ -259,6 +259,9 @@ enum ActionOutput {
     /// SUCCESS envelope (`data.ok: false`, `data.slug:
     /// deploy_rehearsal_red`) and exit 6, set in `main` after the envelope.
     DeployRehearsal(actions::deploy_projects::DeployRehearsalResult),
+    /// `ign deploy projects --rehearse <R> --check`: the rehearsal target's
+    /// checks and both gateways' identity reads passed. Nothing was written.
+    DeployRehearsalTarget(actions::deploy_projects::RehearsalTargetChecked),
     /// `ign api call` — the raw passthrough's outcome: method/path
     /// echo plus the gateway's verbatim answer (status + RawValue
     /// body; the README's documented contract exception).
@@ -445,6 +448,7 @@ impl ActionOutput {
             ActionOutput::DeployRollback(result) => render_success(profile, result, compact),
             ActionOutput::DeployProjects(result) => render_success(profile, result, compact),
             ActionOutput::DeployRehearsal(result) => render_success(profile, result, compact),
+            ActionOutput::DeployRehearsalTarget(result) => render_success(profile, result, compact),
             ActionOutput::ApiCall(result) => render_success(profile, result, compact),
             ActionOutput::LicenseStatus(result) => render_success(profile, result, compact),
             ActionOutput::RedundancyStatus(result) => render_success(profile, result, compact),
@@ -3946,6 +3950,21 @@ async fn dispatch(cli: Cli, mode: RenderMode) -> (Option<String>, Result<ActionO
                     );
                 }
                 let profile = loaded.target.nodes.master.profile.clone();
+                // `--rehearse <R> --check`: the rehearsal's safety checks
+                // alone, over REST reads and before any host is built, so the
+                // rehearse action can run them before it writes to the
+                // rehearsal gateway.
+                if check && let Some(rehearse_env) = &rehearse {
+                    let result = Box::pin(rehearsal_target_check(
+                        &mut config,
+                        &loaded,
+                        &input,
+                        rehearse_env,
+                    ))
+                    .await
+                    .map(ActionOutput::DeployRehearsalTarget);
+                    return (Some(profile), result);
+                }
                 // The host is read directly for the `.git` probe (25-07,
                 // DPRJ-04). A master node with no host access, or one this
                 // build cannot reach yet, refuses here, before any gateway
@@ -5035,6 +5054,45 @@ fn rehearsal_parts(
         host,
         session,
         tag_delete,
+    })
+}
+
+/// `deploy projects --rehearse <R> --check`: load `targets/<R>.yaml`,
+/// resolve both master profiles and run the rehearsal's safety checks
+/// (`check_rehearsal_gateways`). GET requests only; no host is built.
+async fn rehearsal_target_check(
+    config: &mut Config,
+    loaded: &actions::deploy_projects::LoadedProject,
+    input: &actions::deploy_projects::ProjectsInput,
+    rehearse_env: &str,
+) -> Result<actions::deploy_projects::RehearsalTargetChecked, CoreError> {
+    let (target_file, target) = actions::deploy::load_target(&input.targets, rehearse_env)?;
+    let session = named_profile_client(config, &loaded.target.nodes.master.profile)?;
+    let rsession = named_profile_client(config, &target.nodes.master.profile)?;
+    let mut env_urls = vec![session.profile_url().to_string()];
+    if let Some(backup) = &loaded.target.nodes.backup
+        && let Some(found) = config.profiles.get(&backup.profile)
+    {
+        env_urls.push(found.url.to_string());
+    }
+    let gateway = actions::deploy_projects::GatewayProjects(session.api());
+    let rgateway = actions::deploy_projects::GatewayProjects(rsession.api());
+    actions::deploy_projects::check_rehearsal_gateways(
+        &loaded.target,
+        &env_urls,
+        &target_file,
+        &target,
+        rsession.profile_url().as_str(),
+        &rgateway,
+        &gateway,
+    )
+    .await?;
+    Ok(actions::deploy_projects::RehearsalTargetChecked {
+        env: input.env.clone(),
+        rehearsal_env: rehearse_env.to_string(),
+        target_file,
+        gateway: target.gateway.clone(),
+        gateway_name: target.nodes.master.gateway_name.clone().unwrap_or_default(),
     })
 }
 
