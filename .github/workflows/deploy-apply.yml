@@ -283,16 +283,41 @@ jobs:
           set -euo pipefail
           fail() { echo "::error::$*"; exit 1; }
           name_re='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+          # >>> shared:url-ok
+          # Every request to a gateway carries its profile's credential, so a gateway URL is
+          # https, or plain http only to a loopback host (localhost, 127.0.0.0/8, [::1]),
+          # the rule ign holds the tagDelete caller pair to. No user information, and no
+          # whitespace, quotes, backslashes or control characters. A loopback address may
+          # be written in any form ign's URL parser reads as one: [::1] with its zero
+          # groups written out or compressed, and 127 followed by one to three decimal
+          # parts (127.1 is 127.0.0.1). Octal and hex forms are refused.
           url_ok() {
-            case "$1" in
-              http://*|https://*) ;;
-              *) return 1 ;;
-            esac
+            local rest authority host
             case "$1" in
               *[[:space:][:cntrl:]\"\'\\]*) return 1 ;;
             esac
-            return 0
+            case "$1" in
+              https://*|http://*) ;;
+              *) return 1 ;;
+            esac
+            rest="${1#*://}"
+            authority="${rest%%[/?#]*}"
+            case "$authority" in
+              *@*) return 1 ;;
+            esac
+            case "$1" in
+              https://*) return 0 ;;
+            esac
+            if [[ "$authority" == \[* ]]; then
+              host="${authority%%]*}]"
+            else
+              host="${authority%%:*}"
+            fi
+            host="$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"
+            [ "$host" = localhost ] || [[ "$host" =~ ^\[[0:]*:0*1\]$ ]] \
+              || [[ "$host" =~ ^127(\.[0-9]+){1,3}$ ]]
           }
+          # <<< shared:url-ok
           case "$IGN_SSL_VERIFY" in
             true|false) ;;
             *) fail "ssl-verify must be exactly true or false" ;;
@@ -305,7 +330,7 @@ jobs:
                 fail "${pair,,}-profile and ${pair,,}-url must be given together"
               fi
               [[ "${!pname}" =~ $name_re ]] || fail "${pair,,}-profile must match $name_re"
-              url_ok "${!purl}" || fail "${pair,,}-url must be an http(s) URL without whitespace, quotes, backslashes or control characters"
+              url_ok "${!purl}" || fail "${pair,,}-url must be an https URL, or http to a loopback host, without user information, whitespace, quotes, backslashes or control characters (every request carries the credential)"
             fi
           done
           if [ -n "$IGN_BACKUP_PROFILE" ] && [ "$IGN_BACKUP_PROFILE" = "$IGN_MASTER_PROFILE" ]; then
@@ -364,6 +389,11 @@ jobs:
           while IFS= read -r v; do
             unset "$v"
           done < <(compgen -v IGNITION_TOKEN_ || true)
+          # The tagDelete caller pair (26-REVIEW IN-04): never taken from the
+          # runner's environment.
+          while IFS= read -r v; do
+            unset "$v"
+          done < <(compgen -v IGNITION_TAG_DELETE_ || true)
           if [ "$RUNNER_OS" = "Windows" ]; then
             sysroot="$(cygpath -u "${SYSTEMROOT:-C:/Windows}")"
             PATH="$sysroot/System32/OpenSSH:$PATH"
@@ -426,7 +456,12 @@ jobs:
           fi
           targets_args=()
           if [ -n "${IGN_TARGETS_DIR:-}" ]; then targets_args=(--targets "$IGN_TARGETS_DIR"); fi
-          touch "$out/.apply-start"
+          # This run's nonce goes to the step output first, then into the start marker:
+          # the stage step trusts the marker only when it holds that nonce, so a marker an
+          # earlier run left behind never makes its run directories this run's.
+          nonce="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+          echo "nonce=$nonce" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$nonce" > "$out/.apply-start"
           set +e
           "$IGN_BIN" deploy apply --env "$IGN_ENV" --repo "$IGN_REPO_DIR" ${targets_args[@]+"${targets_args[@]}"} --yes --json \
             --plan-sha256 "$IGN_PLAN_SHA256" \
@@ -443,6 +478,8 @@ jobs:
         shell: bash
         env:
           IGN_REPO_DIR: ${{ inputs.repo-dir }}
+          IGN_STATE_NONCE: ${{ steps.run.outputs.nonce }}
+          IGN_RUN_OUTCOME: ${{ steps.run.outcome }}
         run: |
           # >>> body:stage
           set -euo pipefail
@@ -450,11 +487,30 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ]; then root="$(cygpath -u "$RUNNER_TEMP")"; fi
           out="$root/ign-out"
           art="$root/ign-artifacts"
-          rm -rf "$art"
+          # The run-directory listing goes to a file outside the staging directory and is
+          # read only after find succeeded: a find that fails stops the step, and the
+          # staging directory is removed, instead of staging records from a short list.
+          list="$root/ign-stage-list"
+          trap 'rc=$?; rm -f "$list"; if [ "$rc" -ne 0 ]; then rm -rf "$art"; fi' EXIT
+          rm -rf "$art" "$list"
           mkdir -p "$art"
           marker="$out/.apply-start"
+          # >>> shared:trust-marker
+          # The marker counts only when the run step of this invocation wrote it: it holds
+          # this invocation's nonce and the run step was not skipped. A marker an earlier
+          # invocation left behind never makes its run directories this run's.
+          started=false
+          if [ "${IGN_RUN_OUTCOME:-}" != skipped ] && [ -n "${IGN_STATE_NONCE:-}" ] \
+            && [ -f "$marker" ] && [ ! -L "$marker" ] && [ "$(cat -- "$marker")" = "$IGN_STATE_NONCE" ]; then
+            started=true
+          fi
+          # <<< shared:trust-marker
           base="$IGN_REPO_DIR/.ign/deploy"
-          if [ -f "$marker" ] && [ -d "$base" ]; then
+          if [ "$started" = true ] && [ -d "$base" ]; then
+            if ! find "$base" -mindepth 2 -maxdepth 2 -type d -newer "$marker" > "$list"; then
+              echo "::error::refusing to upload: could not list the run directories below $base"
+              exit 1
+            fi
             while IFS= read -r d; do
               if [ -L "$d" ]; then continue; fi
               gw="$(basename "$(dirname "$d")")"
@@ -464,7 +520,7 @@ jobs:
               for f in run.json result.json events.ndjson; do
                 if [ -f "$d/$f" ] && [ ! -L "$d/$f" ]; then cp "$d/$f" "$dest/$f"; fi
               done
-            done < <(find "$base" -mindepth 2 -maxdepth 2 -type d -newer "$marker")
+            done < "$list"
           fi
           for f in apply.stdout.json apply.stderr.json; do
             if [ -f "$out/$f" ] && [ ! -L "$out/$f" ]; then cp "$out/$f" "$art/$f"; fi

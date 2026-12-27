@@ -5106,13 +5106,19 @@ fn rehearse_action_runs_ign_rehearse() {
     );
 
     // Tokens: each input is read once, in the environment of this step, and
-    // becomes IGNITION_TOKEN_<UPPER(profile)> for ign alone. The rehearsal
-    // token is read once more, by the tagDelete install step, which talks to
-    // the rehearsal gateway only.
+    // becomes IGNITION_TOKEN_<UPPER(profile)> for ign alone. Both are read
+    // once more by the tagDelete install step: the check token for the
+    // rehearsal's read-only safety checks before the install, the rehearsal
+    // token for the install on the rehearsal gateway.
     assert_eq!(
         text.matches("inputs.check-token").count(),
-        1,
-        "check-token is used once"
+        2,
+        "check-token is used twice"
+    );
+    assert!(
+        step_named(&steps_of(&text), TAG_DELETE_STEP)
+            .contains("IGN_MASTER_TOKEN: ${{ inputs.check-token }}"),
+        "the second use is the safety checks before the tagDelete install"
     );
     assert_eq!(
         text.matches("inputs.rehearsal-token").count(),
@@ -5431,6 +5437,20 @@ fn actions_reset_their_state_and_trust_only_their_own_marker() {
         }
         let code = code_of(&run_block(first).expect("a script"));
         let removed = code.find("rm -rf -- ").expect("the reset");
+        // One refusal comes first: a rehearsal-artifact the reset would delete.
+        // It mints no nonce, so nothing an earlier run left is trusted.
+        let code = match code.find("if [ -n \"$art_cleared\" ]; then") {
+            Some(at) if path == APPLY_ACTION => {
+                let end = code[at..].find("fi").expect("its end") + at;
+                assert!(
+                    end < removed,
+                    "{path}: the overlap refusal precedes the reset"
+                );
+                format!("{}{}", &code[..at], &code[end..])
+            }
+            _ => code,
+        };
+        let removed = code.find("rm -rf -- ").expect("the reset");
         if let Some(check) = code.find("fail ") {
             assert!(
                 removed < check,
@@ -5572,6 +5592,22 @@ fn rehearse_not_started_names_the_tag_delete_install() {
     assert!(
         report.contains("the tagDelete install may already have changed the rehearsal gateway"),
         "{report}"
+    );
+    // A cancelled install may have written before it was stopped: only a
+    // successful install that installed nothing, or a skipped one, is clean.
+    let touched = report
+        .lines()
+        .find(|l| l.contains("const tdTouched = "))
+        .expect("the tdTouched rule");
+    for outcome in ["'failure'", "'cancelled'"] {
+        assert!(
+            touched.contains(&format!("tdOutcome === {outcome}")),
+            "{outcome}: {touched}"
+        );
+    }
+    assert!(
+        touched.contains("(tdOutcome === 'success' && str(env.IGN_TAG_DELETE_ENABLED) === 'true')"),
+        "{touched}"
     );
 }
 
@@ -5842,6 +5878,363 @@ fn apply_action_symlink_guard_fails_closed() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("could not list"));
 }
 
+/// Every action's gateway URLs carry the profile's token: each takes https, or
+/// plain http only to a loopback host (localhost, 127.0.0.0/8, [::1]), with
+/// the same `url_ok`, before any config is written. The README says so.
+#[cfg(unix)]
+#[test]
+fn actions_refuse_cleartext_http_to_a_remote_gateway() {
+    let url_ok = shared_block(&repo_file(APPLY_ACTION), "url-ok");
+    for (path, text) in all_project_actions() {
+        assert_eq!(shared_block(&text, "url-ok"), url_ok, "{path}");
+    }
+    for (url, ok) in [
+        ("https://gateway.example.com:8043", true),
+        ("https://gateway.example.com", true),
+        ("http://gateway.example.com:8088", false),
+        ("http://10.0.0.5:8088", false),
+        ("http://localhost:8088", true),
+        ("http://LOCALHOST", true),
+        ("http://127.0.0.1:8088/", true),
+        ("http://127.1.2.3", true),
+        ("http://[::1]:8088", true),
+        ("http://[0:0:0:0:0:0:0:1]:8088", true),
+        ("http://[0::1]", true),
+        ("http://[0000::0001]:8088", true),
+        ("http://127.1:8088", true),
+        ("http://127.0.1", true),
+        ("http://127", false),
+        ("http://[::2]", false),
+        ("http://[1::1]", false),
+        ("http://[::ffff:127.0.0.1]", false),
+        ("http://0177.0.0.1", false),
+        ("http://0x7f.0.0.1", false),
+        ("http://127.0.0.1.5", false),
+        ("http://127.0.0.1.example.com", false),
+        ("http://localhost.example.com", false),
+        ("http://user@localhost", false),
+        ("ftp://localhost", false),
+        ("https://gateway.example.com/a b", false),
+        ("https://gateway.example.com/\"", false),
+    ] {
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "set -euo pipefail\n{url_ok}\nif url_ok \"$1\"; then echo yes; else echo no; fi"
+            ))
+            .arg("url_ok")
+            .arg(url)
+            .output()
+            .expect("bash");
+        let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert_eq!(got, if ok { "yes" } else { "no" }, "{url}");
+    }
+    let readme = repo_file("README.md");
+    assert!(
+        readme.contains("A gateway URL given to any of the four actions, or to the `deploy-plan` and\n`deploy-apply` workflows, must be `https`"),
+        "the README states the transport rule"
+    );
+}
+
+/// The deploy-plan and deploy-apply workflows write the same config as the
+/// actions, so they hold gateway URLs to the same transport rule: their
+/// `write-config` and `url-ok` blocks match the apply action's line for line
+/// (indentation aside). The deploy-apply stage step reads no listing through
+/// process substitution, where a failed find would go unnoticed.
+#[test]
+fn workflows_hold_gateway_urls_to_the_actions_rule() {
+    let dedent = |block: String| -> Vec<String> {
+        block.lines().map(|l| l.trim_start().to_string()).collect()
+    };
+    let action = repo_file(APPLY_ACTION);
+    for path in [
+        ".github/workflows/deploy-plan.yml",
+        ".github/workflows/deploy-apply.yml",
+    ] {
+        let text = repo_file(path);
+        for name in ["url-ok", "write-config"] {
+            assert_eq!(
+                dedent(shared_block(&text, name)),
+                dedent(shared_block(&action, name)),
+                "{path}: shared:{name}"
+            );
+        }
+    }
+    let apply = repo_file(".github/workflows/deploy-apply.yml");
+    let at = apply.find("# >>> body:stage").expect("the stage body");
+    let end = apply.find("# <<< body:stage").expect("its end");
+    assert!(
+        !apply[at..end].contains("<(find"),
+        "the stage step lists through a file, not process substitution"
+    );
+}
+
+/// The deploy-apply workflow runs ign with the apply action's environment
+/// block (the tagDelete caller pair is never taken from the runner, 26-REVIEW
+/// IN-04), and the deploy-plan workflow with the same block. Its stage step
+/// trusts the start marker only when this run's run step wrote it, with the
+/// apply action's trust-marker block and the run step's nonce and outcome.
+#[test]
+fn deploy_workflows_keep_the_apply_actions_env_and_trust_marker() {
+    let dedent = |block: String| -> Vec<String> {
+        block.lines().map(|l| l.trim_start().to_string()).collect()
+    };
+    let action = repo_file(APPLY_ACTION);
+    for path in [
+        ".github/workflows/deploy-plan.yml",
+        ".github/workflows/deploy-apply.yml",
+    ] {
+        assert_eq!(
+            dedent(shared_block(&repo_file(path), "ign-env")),
+            dedent(shared_block(&action, "ign-env")),
+            "{path}: shared:ign-env"
+        );
+    }
+    let apply = repo_file(".github/workflows/deploy-apply.yml");
+    assert_eq!(
+        dedent(shared_block(&apply, "trust-marker")),
+        dedent(shared_block(&action, "trust-marker")),
+        "deploy-apply.yml: shared:trust-marker"
+    );
+    let steps = steps_of(&apply);
+    let stage = step_named(&steps, "Stage deploy records");
+    assert!(
+        stage.contains("IGN_STATE_NONCE: ${{ steps.run.outputs.nonce }}")
+            && stage.contains("IGN_RUN_OUTCOME: ${{ steps.run.outcome }}"),
+        "the stage step reads the run step's nonce and outcome: {stage}"
+    );
+    assert!(
+        !run_block(step_named(&steps, "Run ign deploy apply"))
+            .expect("a script")
+            .contains("touch \"$out/.apply-start\""),
+        "the run step writes its nonce into the marker, not an empty file"
+    );
+}
+
+/// A start marker that this run's run step did not write (another nonce, or
+/// a skipped run step) never makes the run directories below it this run's:
+/// the deploy-apply workflow's stage step stages none of them.
+#[cfg(unix)]
+#[test]
+fn deploy_apply_workflow_stage_ignores_a_marker_it_did_not_write() {
+    let id = "20261015T142233Z-a1b2c3";
+    let apply = repo_file(".github/workflows/deploy-apply.yml");
+    let script =
+        run_block(step_named(&steps_of(&apply), "Stage deploy records")).expect("a script");
+    for (marker_nonce, outcome, staged) in [
+        (NONCE, "success", true),
+        ("another-run", "success", false),
+        (NONCE, "skipped", false),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_dir = dir.path().join("ign-out");
+        std::fs::create_dir_all(&out_dir).expect("mkdir");
+        let marker = out_dir.join(".apply-start");
+        std::fs::write(&marker, format!("{marker_nonce}\n")).expect("marker");
+        let touched = std::process::Command::new("touch")
+            .args(["-t", "202001010000"])
+            .arg(&marker)
+            .status()
+            .expect("touch");
+        assert!(touched.success());
+        let run = dir.path().join("sub/.ign/deploy/gw").join(id);
+        std::fs::create_dir_all(&run).expect("mkdir");
+        std::fs::write(run.join("run.json"), "{}").expect("run.json");
+        let done = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .current_dir(dir.path())
+            .env("RUNNER_TEMP", dir.path())
+            .env("RUNNER_OS", "Linux")
+            .env("IGN_REPO_DIR", "sub")
+            .env("IGN_STATE_NONCE", NONCE)
+            .env("IGN_RUN_OUTCOME", outcome)
+            .output()
+            .expect("bash");
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&done.stdout),
+            String::from_utf8_lossy(&done.stderr)
+        );
+        assert!(done.status.success(), "{marker_nonce}/{outcome}: {log}");
+        assert_eq!(
+            dir.path()
+                .join("ign-artifacts/gw")
+                .join(id)
+                .join("run.json")
+                .exists(),
+            staged,
+            "{marker_nonce}/{outcome}: {log}"
+        );
+    }
+}
+
+/// The apply's first step clears ign-out and ign-artifacts below RUNNER_TEMP,
+/// where the rehearse action stages its artifact. A rehearsal-artifact at or
+/// below either is refused with that reason before the reset runs, so the
+/// artifact is still there to copy elsewhere, also when the rehearsal id is
+/// missing; one elsewhere below RUNNER_TEMP passes untouched. A refused first
+/// step skips the stage step (which clears ign-artifacts) and so the upload.
+#[cfg(unix)]
+#[test]
+fn apply_action_refuses_a_rehearsal_artifact_its_reset_clears() {
+    let text = repo_file(APPLY_ACTION);
+    let script = run_block(steps_of(&text).first().expect("a first step")).expect("a script");
+    let id = "20261015T142233Z-a1b2c3";
+    let steps = steps_of(&text);
+    assert!(
+        step_named(&steps, "Stage deploy records")
+            .contains("if: always() && steps.state.outcome == 'success'"),
+        "a refused first step skips the stage step"
+    );
+    assert!(
+        step_named(&steps, "Upload deploy records")
+            .contains("if: always() && steps.stage.outcome == 'success'"),
+        "only a staged artifact is uploaded"
+    );
+    let run_state = |dir: &Path, artifact: &str, with_id: bool| {
+        let output = dir.join("github_output");
+        std::fs::write(&output, "").expect("output");
+        let mut cmd = std::process::Command::new("bash");
+        cmd.arg("-c")
+            .arg(&script)
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("RUNNER_TEMP", dir)
+            .env("RUNNER_OS", "Linux")
+            .env("GITHUB_OUTPUT", &output)
+            .env("GITHUB_RUN_ID", "4242")
+            .env("GITHUB_RUN_ATTEMPT", "1")
+            .env("IGN_ARTIFACT_SHA256", "a".repeat(64))
+            .env("IGN_CHECKED_TARGETS_SHA", "b".repeat(40))
+            .env("IGN_MASTER_TOKEN", "t")
+            .env("IGN_ALLOW_DOWNGRADE", "false")
+            .env("IGN_REHEARSAL_ID", if with_id { id } else { "" })
+            .env("IGN_REHEARSAL_ARTIFACT", artifact);
+        for var in [
+            "IGN_TAGS_SHA256",
+            "IGN_BACKUP_PROFILE",
+            "IGN_BACKUP_URL",
+            "IGN_BACKUP_TOKEN",
+            "IGN_SSH_KEY",
+            "IGN_SSH_KEY_ENV",
+            "IGN_PROJECT_REF",
+        ] {
+            cmd.env(var, "");
+        }
+        cmd.output().expect("bash")
+    };
+    for (rel, refused, with_id) in [
+        ("ign-artifacts", true, true),
+        ("ign-out/sub", true, true),
+        ("ign-artifacts", true, false),
+        ("rehearsal", false, true),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let record = dir.path().join(rel).join("deploy/gw/rehearsals");
+        std::fs::create_dir_all(&record).expect("mkdir");
+        std::fs::write(record.join(format!("{id}.json")), "{}").expect("record");
+        let artifact = dir.path().join(rel);
+        let out = run_state(dir.path(), artifact.to_str().expect("utf-8"), with_id);
+        let log = String::from_utf8_lossy(&out.stdout).to_string();
+        if refused {
+            assert!(!out.status.success(), "{rel}: {log}");
+            assert!(log.contains("clears"), "{rel}: {log}");
+            assert!(
+                record.join(format!("{id}.json")).exists(),
+                "{rel}: the refusal leaves the artifact in place"
+            );
+        } else {
+            assert!(out.status.success(), "{rel}: {log}");
+            assert!(record.join(format!("{id}.json")).exists(), "{rel}");
+        }
+    }
+}
+
+/// Security fix: the copy into the project repo's `.ign/deploy` refuses a
+/// symlink (or any entry that is not a plain file or directory) already in
+/// that tree, so a link committed to the project repo cannot carry the copy
+/// outside it. A failed listing stops the job too.
+#[cfg(unix)]
+#[test]
+fn apply_action_refuses_a_symlink_in_the_repos_deploy_tree() {
+    let text = repo_file(APPLY_ACTION);
+    let run = run_block(step_named(&steps_of(&text), "Run ign deploy projects")).expect("a script");
+    let from = run.find("ign_dir=\"$repo/.ign\"").expect("the copy");
+    let to = run[from..]
+        .find("rehearsal_args=(--rehearsal")
+        .expect("the copy ends")
+        + from;
+    let copy: String = run[from..to]
+        .lines()
+        .map(|l| l.trim_start())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let script = format!(
+        "set -uo pipefail\nfail() {{ echo \"::error::$*\"; exit 1; }}\nrepo=project\nart_src=art\n{copy}\necho copied\n"
+    );
+    let id = "20261015T142233Z-a1b2c3";
+    let run_copy = |dir: &Path, path: Option<std::ffi::OsString>| {
+        let mut cmd = std::process::Command::new("bash");
+        cmd.arg("-c").arg(&script).current_dir(dir);
+        if let Some(path) = path {
+            cmd.env("PATH", path);
+        }
+        cmd.output().expect("bash")
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let art = dir.path().join("art/deploy/gw/rehearsals");
+    std::fs::create_dir_all(&art).expect("mkdir");
+    std::fs::write(art.join(format!("{id}.json")), "{\"record\":1}").expect("record");
+    let rehearsals = dir.path().join("project/.ign/deploy/gw/rehearsals");
+    std::fs::create_dir_all(&rehearsals).expect("mkdir");
+    let outside = dir.path().join("outside.txt");
+    std::fs::write(&outside, "untouched").expect("outside");
+    std::os::unix::fs::symlink(&outside, rehearsals.join(format!("{id}.json"))).expect("symlink");
+    let out = run_copy(dir.path(), None);
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success(),
+        "a symlink in the repo's tree is refused: {log}"
+    );
+    assert!(log.contains("symlink"), "{log}");
+    assert_eq!(
+        std::fs::read_to_string(&outside).expect("outside"),
+        "untouched",
+        "nothing was written through the link"
+    );
+    std::fs::remove_file(rehearsals.join(format!("{id}.json"))).expect("rm");
+    let out = run_copy(dir.path(), None);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("copied"),
+        "a clean tree is copied: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(rehearsals.join(format!("{id}.json"))).expect("copied"),
+        "{\"record\":1}"
+    );
+    use std::os::unix::fs::PermissionsExt;
+    let bin = tempfile::tempdir().expect("tempdir");
+    let stub = bin.path().join("find");
+    std::fs::write(&stub, "#!/bin/sh\necho 'find: stub failure' >&2\nexit 1\n").expect("stub");
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let mut path = std::ffi::OsString::from(bin.path());
+    if let Some(rest) = std::env::var_os("PATH") {
+        path.push(":");
+        path.push(rest);
+    }
+    let out = run_copy(dir.path(), Some(path));
+    assert!(!out.status.success(), "a failed find is refused");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("could not list"));
+}
+
 /// T3b: the rollback action's `release` input says what it is when
 /// `project-ref` is set; no verify-project step repeats the first step's
 /// 40-hex check; and the README says that a non-tag caller of
@@ -5894,10 +6287,22 @@ struct TagDeleteStepRun {
 /// that records its calls and answers `webdev status` with `status_body`.
 #[cfg(unix)]
 fn run_tag_delete_step(inputs: &[(&str, &str)], status_body: &str) -> TagDeleteStepRun {
+    run_tag_delete_step_with(inputs, status_body, false)
+}
+
+/// [`run_tag_delete_step`], with the fake ign refusing the rehearsal's
+/// safety checks (`deploy projects --rehearse --check`) when `guard_refuses`.
+#[cfg(unix)]
+fn run_tag_delete_step_with(
+    inputs: &[(&str, &str)],
+    status_body: &str,
+    guard_refuses: bool,
+) -> TagDeleteStepRun {
     let text = repo_file(REHEARSE_ACTION);
     let script = run_block(step_named(&steps_of(&text), TAG_DELETE_STEP)).expect("a script");
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir_all(dir.path().join("project/sub")).expect("mkdir");
+    std::fs::create_dir_all(dir.path().join("targets/targets")).expect("mkdir");
     let calls = dir.path().join("calls");
     let status = dir.path().join("status.json");
     std::fs::write(&status, status_body).expect("status body");
@@ -5908,9 +6313,12 @@ fn run_tag_delete_step(inputs: &[(&str, &str)], status_body: &str) -> TagDeleteS
             "#!/usr/bin/env bash\n\
              printf 'ARGS %s\\n' \"$*\" >> '{calls}'\n\
              env | grep '^IGNITION_' | sort >> '{calls}'\n\
-             case \"$*\" in *'webdev status'*) cat '{status}' ;; *) echo '{{\"ok\":true}}' ;; esac\n",
+             case \"$*\" in *'webdev status'*) cat '{status}' ;; \
+             *'--rehearse'*) if [ {refuse} = yes ]; then echo '{{\"ok\":false,\"error\":{{\"code\":\"rehearsal_target_invalid\"}}}}' >&2; exit 2; fi; echo '{{\"ok\":true}}' ;; \
+             *) echo '{{\"ok\":true}}' ;; esac\n",
             calls = calls.display(),
-            status = status.display()
+            status = status.display(),
+            refuse = if guard_refuses { "yes" } else { "no" }
         ),
     )
     .expect("fake ign");
@@ -5930,6 +6338,11 @@ fn run_tag_delete_step(inputs: &[(&str, &str)], status_body: &str) -> TagDeleteS
         .env("GITHUB_OUTPUT", &output)
         .env("IGN_BIN", &fake)
         .env("IGN_REPO_DIR", "sub")
+        .env("IGN_ENV", "prod")
+        .env("IGN_RELEASE", "v1.0.0")
+        .env("IGN_REHEARSAL_ENV", "rig")
+        .env("IGN_TARGETS_DIR", dir.path().join("targets"))
+        .env("IGN_MASTER_TOKEN", "check-token")
         .env("IGN_MASTER_PROFILE", "prod")
         .env("IGN_REHEARSAL_PROFILE", "rig-a")
         .env("IGN_REHEARSAL_URL", "https://rehearsal.example.com:8043")
@@ -6084,23 +6497,59 @@ fn rehearse_tag_delete_step_installs_on_the_rehearsal_profile_only() {
     let run = run_tag_delete_step(&full, present);
     assert!(run.ok, "{}", run.log);
     assert_eq!(run.output, "enabled=true\n");
-    let calls: Vec<&str> = run.calls.lines().collect();
-    let args: Vec<&str> = calls
-        .iter()
-        .copied()
-        .filter(|l| l.starts_with("ARGS "))
-        .collect();
+    // one group per call: its ARGS line, then the IGNITION_ variables it saw
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for line in run.calls.lines() {
+        match line.strip_prefix("ARGS ") {
+            Some(args) => groups.push((args.to_string(), Vec::new())),
+            None => groups
+                .last_mut()
+                .expect("an ARGS line first")
+                .1
+                .push(line.to_string()),
+        }
+    }
+    let targets = run.calls.lines().next().unwrap_or_default();
+    let targets = targets
+        .split(" --targets ")
+        .nth(1)
+        .and_then(|t| t.split(' ').next())
+        .unwrap_or_default()
+        .to_string();
+    let args: Vec<&str> = groups.iter().map(|(a, _)| a.as_str()).collect();
     assert_eq!(
         args,
         [
-            "ARGS --profile rig-a webdev deploy --with-tag-delete --tag-delete-repo project/sub --tag-delete-user-source default --tag-delete-role Tag Deleter --json",
-            "ARGS --profile rig-a webdev status --json",
-        ]
+            format!(
+                "deploy projects --env prod --release v1.0.0 --repo project/sub --targets {targets} --rehearse rig --check --json"
+            )
+            .as_str(),
+            "--profile rig-a webdev deploy --with-tag-delete --tag-delete-repo project/sub --tag-delete-user-source default --tag-delete-role Tag Deleter --json",
+            "--profile rig-a webdev status --json",
+        ],
+        "the rehearsal's safety checks run before the install"
     );
-    let env: Vec<&str> = calls
+    assert!(targets.ends_with("/targets"), "{targets}");
+    // the checks read both gateways with the read-only check token and the
+    // rehearsal token; no tagDelete pair rides them
+    let guard_env = &groups[0].1;
+    for want in [
+        "IGNITION_TOKEN_PROD=check-token",
+        "IGNITION_TOKEN_RIG_A=rig-token",
+    ] {
+        assert!(guard_env.iter().any(|l| l == want), "{want}: {guard_env:?}");
+    }
+    assert!(
+        guard_env
+            .iter()
+            .all(|l| l.starts_with("IGNITION_TOKEN_PROD=check-token")
+                || l.starts_with("IGNITION_TOKEN_RIG_A=")
+                || l.starts_with("IGNITION_CLI_CONFIG=")),
+        "the checks see the two tokens only: {guard_env:?}"
+    );
+    let env: Vec<&str> = groups[1..]
         .iter()
-        .copied()
-        .filter(|l| !l.starts_with("ARGS "))
+        .flat_map(|(_, env)| env.iter().map(String::as_str))
         .collect();
     for want in [
         "IGNITION_TAG_DELETE_PASSWORD_RIG_A=Pw-fake-Z9",
@@ -6149,6 +6598,31 @@ fn rehearse_tag_delete_step_installs_on_the_rehearsal_profile_only() {
         let run = run_tag_delete_step(&full, body);
         assert!(!run.ok, "{body}");
     }
+}
+
+/// The rehearsal's safety checks run before the install: when ign refuses
+/// the rehearsal target or its gateway, the step stops before webdev deploy,
+/// so nothing is written to that gateway.
+#[cfg(unix)]
+#[test]
+fn rehearse_tag_delete_step_checks_the_rehearsal_gateway_first() {
+    let full = [
+        ("tag-delete-user", "deployer"),
+        ("tag-delete-password", "Pw-fake-Z9"),
+        ("tag-delete-user-source", "default"),
+        ("tag-delete-role", "Deployer"),
+    ];
+    let run = run_tag_delete_step_with(&full, "", true);
+    assert!(!run.ok, "{}", run.log);
+    let args: Vec<&str> = run
+        .calls
+        .lines()
+        .filter(|l| l.starts_with("ARGS "))
+        .collect();
+    assert_eq!(args.len(), 1, "only the checks ran: {args:?}");
+    assert!(args[0].contains("--rehearse rig --check"), "{args:?}");
+    assert!(run.log.contains("rehearsal_target_invalid"), "{}", run.log);
+    assert!(!run.output.contains("enabled=true"), "{}", run.output);
 }
 
 /// The transport rule ign holds the caller pair to: https, or http to a
@@ -6298,6 +6772,141 @@ fn actions_pass_allow_downgrade() {
     }
 }
 
+/// `--rehearse <R> --check` runs only the rehearsal target's checks and both
+/// gateways' identity reads, with GET requests alone, and stops: what the
+/// rehearse action runs before it installs anything on the rehearsal
+/// gateway. A target that is not a rehearsal target is refused before either
+/// gateway is contacted; a gateway that reports another name or a redundancy
+/// role other than Independent is refused after the reads, with nothing
+/// written anywhere.
+#[tokio::test]
+async fn rehearse_check_runs_the_rehearsal_guards_only() {
+    let env_server = MockServer::start().await;
+    let rig_server = MockServer::start().await;
+    let redundancy = |role: &str| {
+        json!({"role": role, "activityLevel": "Active", "peerConnected": false,
+               "hasConfigAccess": true, "syncPending": false, "failoverPending": false})
+    };
+    let run_with = |fx: &Fixture, env_uri: &str, rig_uri: &str| {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "active = \"dev\"\n\n[profiles.dev]\nurl = \"{env_uri}\"\nauth = {{ token_env = \"IGNITION_TOKEN\" }}\n\n[profiles.rig]\nurl = \"{rig_uri}\"\nauth = {{ token_env = \"IGNITION_TOKEN\" }}\n"
+            ),
+        )
+        .expect("config");
+        let mut args = check_args(fx, "dev");
+        args.extend(["--rehearse".to_string(), "rig".to_string()]);
+        let out = assert_cmd::Command::cargo_bin("ign")
+            .expect("ign")
+            .env("IGNITION_CLI_CONFIG", &config)
+            .env("IGNITION_TOKEN", "mock:name-key")
+            .env_remove("IGNITION_URL")
+            .env_remove("IGNITION_PROFILE")
+            .env_remove("IGNITION_JSON")
+            .args(&args)
+            .output()
+            .expect("spawn ign");
+        drop(dir);
+        out
+    };
+    let put_rig = |fx: &Fixture, rehearsal: bool| {
+        let rig_data = fx.data.parent().expect("scratch").join("rig-data");
+        std::fs::create_dir_all(&rig_data).expect("rig data");
+        put(
+            &fx.targets,
+            "targets/rig.yaml",
+            format!(
+                "schema_version: 1\ngateway: riggw\nmode: dev\n{}nodes:\n  master:\n    profile: rig\n    gateway_name: rig-gw\n    local:\n      data_dir: '{}'\n",
+                if rehearsal { "rehearsal: true\n" } else { "" },
+                rig_data.display()
+            )
+            .as_bytes(),
+        );
+    };
+
+    // green: both gateways read, nothing else
+    let fx = fixture();
+    put_rig(&fx, true);
+    mount_gateway_name(&env_server, "capgw", 1).await;
+    mount_gateway_name(&rig_server, "rig-gw", 1).await;
+    Mock::given(method("GET"))
+        .and(path("/data/api/v1/redundancy"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(redundancy("Independent")))
+        .with_priority(1)
+        .mount(&rig_server)
+        .await;
+    let out = run_with(&fx, &env_server.uri(), &rig_server.uri());
+    let data = data_of(&out);
+    assert_eq!(data["rehearsal_env"], "rig", "{data}");
+    assert_eq!(data["gateway_name"], "rig-gw", "{data}");
+    assert_eq!(data["target_file"], "targets/rig.yaml", "{data}");
+    for server in [&env_server, &rig_server] {
+        let requests = methods(server).await;
+        assert!(!requests.is_empty());
+        assert_only_gets(&requests);
+    }
+    let rig_requests = methods(&rig_server).await;
+    assert!(
+        rig_requests
+            .iter()
+            .all(|(_, p)| p.contains("gateway-info") || p.contains("redundancy")),
+        "only the identity reads: {rig_requests:?}"
+    );
+
+    // a target without `rehearsal: true` is refused before any request
+    let env_server = MockServer::start().await;
+    let rig_server = MockServer::start().await;
+    let fx = fixture();
+    put_rig(&fx, false);
+    let out = run_with(&fx, &env_server.uri(), &rig_server.uri());
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(error_of(&out)["error"]["code"], "rehearsal_target_invalid");
+    assert!(
+        methods(&rig_server).await.is_empty(),
+        "the rig was not contacted"
+    );
+    assert!(
+        methods(&env_server).await.is_empty(),
+        "env was not contacted"
+    );
+
+    // a node of a pair is refused after the reads
+    let env_server = MockServer::start().await;
+    let rig_server = MockServer::start().await;
+    let fx = fixture();
+    put_rig(&fx, true);
+    mount_gateway_name(&env_server, "capgw", 1).await;
+    mount_gateway_name(&rig_server, "rig-gw", 1).await;
+    Mock::given(method("GET"))
+        .and(path("/data/api/v1/redundancy"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(redundancy("Master")))
+        .with_priority(1)
+        .mount(&rig_server)
+        .await;
+    let out = run_with(&fx, &env_server.uri(), &rig_server.uri());
+    assert_eq!(out.status.code(), Some(2));
+    let err = error_of(&out);
+    assert_eq!(err["error"]["code"], "rehearsal_target_invalid");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Independent"),
+        "{err}"
+    );
+    assert_only_gets(&methods(&rig_server).await);
+    assert!(
+        methods(&env_server)
+            .await
+            .iter()
+            .all(|(verb, _)| verb == "GET"),
+        "env is only read"
+    );
+}
+
 /// I5: `--rehearse` accepts `--allow-downgrade`, so a downgrade can be
 /// rehearsed; `--rollback-run` still refuses it as a usage error.
 #[tokio::test]
@@ -6428,6 +7037,14 @@ fn check_key_env_step_resolves_the_name() {
             Some(read("      read: {user: r, key_env: \"FLOW\", home: /h}\n")),
             "",
             Some("FLOW"),
+        ),
+        // a comment after `read:` still opens the block
+        (
+            Some(read(
+                "      read: # read-only login\n        user: r\n        key_env: CMT\n        home: /h\n",
+            )),
+            "IN",
+            Some("CMT"),
         ),
         (
             Some(format!(
@@ -6727,6 +7344,122 @@ fn rehearse_action_uploads_only_the_record_and_run_files() {
     );
 }
 
+/// A listing of the rehearsal's record or run directory (or the undo's or the
+/// apply's run directory) that fails stops the stage step, so no artifact is staged from
+/// an incomplete listing; the staging directory is removed. A stub find on PATH fails only the listings
+/// that look for this run's entries (`-newer`).
+#[cfg(unix)]
+#[test]
+fn stage_steps_fail_on_a_failed_listing() {
+    use std::os::unix::fs::PermissionsExt;
+    let id = "20261015T142233Z-a1b2c3";
+    let real_find = ["/usr/bin/find", "/bin/find"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .expect("a find");
+    let rows = [
+        (
+            REHEARSE_ACTION,
+            "Stage rehearsal record",
+            ".rehearse-start",
+            true,
+            format!("ign-artifacts/deploy/gw/rehearsals/{id}.json"),
+        ),
+        (
+            ROLLBACK_ACTION,
+            "Stage rollback records",
+            ".rollback-start",
+            false,
+            "ign-artifacts/rollback-run/run.json".to_string(),
+        ),
+        (
+            APPLY_ACTION,
+            "Stage deploy records",
+            ".apply-start",
+            false,
+            format!("ign-artifacts/gw/{id}/run.json"),
+        ),
+    ];
+    for ((action, step, marker_name, rehearse, staged_rel), fail_listing) in
+        rows.iter().flat_map(|row| [(row, false), (row, true)])
+    {
+        let text = repo_file(action);
+        let script = run_block(step_named(&steps_of(&text), step)).expect("a script");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_dir = dir.path().join("ign-out");
+        std::fs::create_dir_all(&out_dir).expect("mkdir");
+        let marker = out_dir.join(marker_name);
+        std::fs::write(&marker, format!("{NONCE}\n")).expect("marker");
+        let touched = std::process::Command::new("touch")
+            .args(["-t", "202001010000"])
+            .arg(&marker)
+            .status()
+            .expect("touch");
+        assert!(touched.success());
+        let gw = dir.path().join("project/sub/.ign/deploy/gw");
+        if *rehearse {
+            let rehearsals = gw.join("rehearsals");
+            std::fs::create_dir_all(&rehearsals).expect("mkdir");
+            std::fs::write(rehearsals.join(format!("{id}.json")), "{}").expect("record");
+        } else {
+            std::fs::create_dir_all(gw.join(id)).expect("mkdir");
+            std::fs::write(gw.join(id).join("run.json"), "{}").expect("run.json");
+        }
+        let staged = dir.path().join(staged_rel);
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("mkdir");
+        let stub = bin.join("find");
+        let body = if fail_listing {
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *\" -newer \"*) echo 'find: stub failure' >&2; exit 1 ;; esac\nexec {real_find} \"$@\"\n"
+            )
+        } else {
+            format!("#!/bin/sh\nexec {real_find} \"$@\"\n")
+        };
+        std::fs::write(&stub, body).expect("stub");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mut path = std::ffi::OsString::from(&bin);
+        if let Some(rest) = std::env::var_os("PATH") {
+            path.push(":");
+            path.push(rest);
+        }
+        let output = dir.path().join("github_output");
+        std::fs::write(&output, "").expect("output");
+        let done = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .current_dir(dir.path())
+            .env("PATH", path)
+            .env("RUNNER_TEMP", dir.path())
+            .env("RUNNER_OS", "Linux")
+            .env("GITHUB_OUTPUT", &output)
+            .env("IGN_REPO_DIR", "sub")
+            .env("IGN_STATE_NONCE", NONCE)
+            .env("IGN_RUN_OUTCOME", "success")
+            .output()
+            .expect("bash");
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&done.stdout),
+            String::from_utf8_lossy(&done.stderr)
+        );
+        if fail_listing {
+            assert!(
+                !done.status.success(),
+                "{action}: a failed listing stops the stage: {log}"
+            );
+            assert!(log.contains("could not list"), "{action}: {log}");
+            assert!(
+                !dir.path().join("ign-artifacts").exists(),
+                "the staging directory is removed"
+            );
+        } else {
+            assert!(done.status.success(), "{action}: {log}");
+            assert!(staged.exists(), "{action}: the record is staged: {log}");
+        }
+    }
+}
+
 /// A refused or failed stage never becomes an artifact. The stage step has an
 /// id; the upload runs only when that step succeeded (and on every other
 /// outcome of the ign step, a red rehearsal included); the stage step removes
@@ -6746,7 +7479,7 @@ fn rehearse_action_never_uploads_a_refused_staging_dir() {
         .find("art=\"$root/ign-artifacts\"")
         .expect("the staging directory");
     let trap = code
-        .find("trap 'rc=$?; if [ \"$rc\" -ne 0 ]; then rm -rf \"$art\"; fi' EXIT")
+        .find("trap 'rc=$?; rm -f \"$list\"; if [ \"$rc\" -ne 0 ]; then rm -rf \"$art\"; fi' EXIT")
         .expect("the stage step removes its staging directory when it fails");
     let first_use = code
         .find("mkdir -p \"$art\"")
@@ -7496,7 +8229,7 @@ fn rollback_action_never_uploads_a_refused_staging_dir() {
         .find("art=\"$root/ign-artifacts\"")
         .expect("the staging directory");
     let trap = code
-        .find("trap 'rc=$?; if [ \"$rc\" -ne 0 ]; then rm -rf \"$art\"; fi' EXIT")
+        .find("trap 'rc=$?; rm -f \"$list\"; if [ \"$rc\" -ne 0 ]; then rm -rf \"$art\"; fi' EXIT")
         .expect("the stage step removes its staging directory when it fails");
     let first_use = code
         .find("mkdir -p \"$art\"")

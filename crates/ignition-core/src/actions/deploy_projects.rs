@@ -368,10 +368,10 @@ mod rehearse;
 
 pub use rehearse::{
     DeployRehearsalResult, ForwardReport, REHEARSAL_RED_SLUG, REHEARSALS_DIR, RehearsalPrepared,
-    RehearsalRecord, RehearsalReport, RehearsalTarget, RehearseOptions, RollbackReport,
-    RollbackSummary, SeedProvider, SeedReport, VerifySummary, check_rehearsal_target,
-    deploy_projects_rehearse, deploy_projects_rehearse_prepare, rehearsal_gate,
-    rehearsal_record_rel,
+    RehearsalRecord, RehearsalReport, RehearsalTarget, RehearsalTargetChecked, RehearseOptions,
+    RollbackReport, RollbackSummary, SeedProvider, SeedReport, VerifySummary,
+    check_rehearsal_gateways, check_rehearsal_target, deploy_projects_rehearse,
+    deploy_projects_rehearse_prepare, rehearsal_gate, rehearsal_record_rel,
 };
 
 /// Most entries a result list carries; the full count rides beside it.

@@ -301,6 +301,8 @@ runs:
           # `read:`) or flow style (`read: {user: r, key_env: X, home: ...}`).
           names="$(awk '
             function unq(v) {
+              # v starts after the spaces that follow the colon: a comment there is the whole value
+              sub(/^#.*$/, "", v)
               sub(/[[:space:]]+#.*$/, "", v)
               sub(/[[:space:]]+$/, "", v)
               if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)
@@ -464,16 +466,41 @@ runs:
         fail() { echo "::error::$*"; exit 1; }
         name_re='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
         upper() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | tr -c 'A-Z0-9' '_'; }
+        # >>> shared:url-ok
+        # Every request to a gateway carries its profile's credential, so a gateway URL is
+        # https, or plain http only to a loopback host (localhost, 127.0.0.0/8, [::1]),
+        # the rule ign holds the tagDelete caller pair to. No user information, and no
+        # whitespace, quotes, backslashes or control characters. A loopback address may
+        # be written in any form ign's URL parser reads as one: [::1] with its zero
+        # groups written out or compressed, and 127 followed by one to three decimal
+        # parts (127.1 is 127.0.0.1). Octal and hex forms are refused.
         url_ok() {
-          case "$1" in
-            http://*|https://*) ;;
-            *) return 1 ;;
-          esac
+          local rest authority host
           case "$1" in
             *[[:space:][:cntrl:]\"\'\\]*) return 1 ;;
           esac
-          return 0
+          case "$1" in
+            https://*|http://*) ;;
+            *) return 1 ;;
+          esac
+          rest="${1#*://}"
+          authority="${rest%%[/?#]*}"
+          case "$authority" in
+            *@*) return 1 ;;
+          esac
+          case "$1" in
+            https://*) return 0 ;;
+          esac
+          if [[ "$authority" == \[* ]]; then
+            host="${authority%%]*}]"
+          else
+            host="${authority%%:*}"
+          fi
+          host="$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"
+          [ "$host" = localhost ] || [[ "$host" =~ ^\[[0:]*:0*1\]$ ]] \
+            || [[ "$host" =~ ^127(\.[0-9]+){1,3}$ ]]
         }
+        # <<< shared:url-ok
         case "$IGN_MASTER_SSL_VERIFY" in
           true|false) ;;
           *) fail "ssl-verify must be exactly true or false" ;;
@@ -489,7 +516,7 @@ runs:
             fail "${pair,,}-profile and ${pair,,}-url are both required"
           fi
           [[ "${!pname}" =~ $name_re ]] || fail "${pair,,}-profile must match $name_re"
-          url_ok "${!purl}" || fail "${pair,,}-url must be an http(s) URL without whitespace, quotes, backslashes or control characters"
+          url_ok "${!purl}" || fail "${pair,,}-url must be an https URL, or http to a loopback host, without user information, whitespace, quotes, backslashes or control characters (every request carries the credential)"
         done
         if [ "$(upper "$IGN_MASTER_PROFILE")" = "$(upper "$IGN_REHEARSAL_PROFILE")" ]; then
           fail "rehearsal-profile must differ from master-profile"
@@ -519,6 +546,11 @@ runs:
         IGN_TAG_DELETE_USER_SOURCE: ${{ inputs.tag-delete-user-source }}
         IGN_TAG_DELETE_ROLE: ${{ inputs.tag-delete-role }}
         IGN_REPO_DIR: ${{ inputs.repo-dir }}
+        IGN_ENV: ${{ inputs.env }}
+        IGN_RELEASE: ${{ inputs.release }}
+        IGN_REHEARSAL_ENV: ${{ inputs.rehearsal-env }}
+        IGN_MASTER_PROFILE: ${{ inputs.master-profile }}
+        IGN_MASTER_TOKEN: ${{ inputs.check-token }}
         IGN_REHEARSAL_PROFILE: ${{ inputs.rehearsal-profile }}
         IGN_REHEARSAL_URL: ${{ inputs.rehearsal-url }}
         IGN_REHEARSAL_SSL_VERIFY: ${{ inputs.rehearsal-ssl-verify }}
@@ -528,8 +560,11 @@ runs:
         # With the tag-delete inputs, ign webdev deploy --with-tag-delete installs the
         # tagDelete route on the REHEARSAL profile, so the rehearsal can delete the tags a
         # release removes; ign stores the route secret in this run's config. Without
-        # them nothing happens. Only the rehearsal profile's token and caller pair reach
-        # ign here; env's profile is never given a tagDelete pair.
+        # them nothing happens. Before the install, ign runs the rehearsal's safety
+        # checks alone, so a gateway the rehearsal would refuse is never written. Only
+        # the rehearsal profile's token and caller pair reach the install; env's
+        # profile is never given a tagDelete pair, and its read-only check token goes
+        # to the checks alone.
         set -uo pipefail
         fail() { echo "::error::$*"; exit 1; }
         upper() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | tr -c 'A-Z0-9' '_'; }
@@ -622,14 +657,45 @@ runs:
         done < <(compgen -v IGNITION_TAG_DELETE_ || true)
         suffix="$(upper "$IGN_REHEARSAL_PROFILE")"
         export "IGNITION_TOKEN_$suffix=$IGN_REHEARSAL_TOKEN"
-        export "IGNITION_TAG_DELETE_USER_$suffix=$user"
-        export "IGNITION_TAG_DELETE_PASSWORD_$suffix=$password"
-        unset IGN_TAG_DELETE_USER IGN_TAG_DELETE_PASSWORD IGN_REHEARSAL_TOKEN user password
+        unset IGN_REHEARSAL_TOKEN
         root="$RUNNER_TEMP"
         if [ "$RUNNER_OS" = "Windows" ]; then root="$(cygpath -u "$RUNNER_TEMP")"; fi
         td_out="$root/ign-tag-delete"
         rm -rf -- "$td_out"
         mkdir -p "$td_out"
+        # >>> rehearsal-guard
+        # The rehearsal's safety checks, before anything is written to the rehearsal
+        # gateway: its target declares rehearsal: true and shares no gateway, name,
+        # profile or URL with env's, and its gateway reports the declared name and the
+        # redundancy role Independent (ign deploy projects --rehearse --check: GET
+        # requests only, no host login). env is read with the read-only check token,
+        # which is unset again before the install.
+        [[ "${IGN_RELEASE:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$ ]] \
+          || fail "release must be a tag such as v1.4.0"
+        [ -n "${IGN_MASTER_PROFILE:-}" ] && [ -n "${IGN_MASTER_TOKEN:-}" ] \
+          || fail "the check-token input is empty or master-profile is not set; the rehearsal's checks read env with the read-only token"
+        master_suffix="$(upper "$IGN_MASTER_PROFILE")"
+        [ "$master_suffix" != "$suffix" ] \
+          || fail "master-profile and rehearsal-profile map to the same IGNITION_TOKEN_ variable"
+        if [ -z "${IGN_TARGETS_DIR:-}" ] || [ ! -d "$IGN_TARGETS_DIR" ] || [ -L "$IGN_TARGETS_DIR" ]; then
+          fail "the targets checkout has no folder at targets-dir"
+        fi
+        export "IGNITION_TOKEN_$master_suffix=$IGN_MASTER_TOKEN"
+        unset IGN_MASTER_TOKEN
+        if ! "$IGN_BIN" deploy projects --env "$IGN_ENV" --release "$IGN_RELEASE" \
+          --repo "project/$IGN_REPO_DIR" --targets "$IGN_TARGETS_DIR" \
+          --rehearse "$IGN_REHEARSAL_ENV" --check --json \
+          > "$td_out/guard.stdout.json" 2> "$td_out/guard.stderr.json"; then
+          # ign's error envelope names no secret, credential or token.
+          cat "$td_out/guard.stderr.json"
+          fail "ign refused the rehearsal target or its gateway; the tagDelete route was not installed and nothing was written"
+        fi
+        unset "IGNITION_TOKEN_$master_suffix"
+        echo "rehearsal target checked: $(tr -d '\r\n' < "$td_out/guard.stdout.json")"
+        # <<< rehearsal-guard
+        export "IGNITION_TAG_DELETE_USER_$suffix=$user"
+        export "IGNITION_TAG_DELETE_PASSWORD_$suffix=$password"
+        unset IGN_TAG_DELETE_USER IGN_TAG_DELETE_PASSWORD user password
         if ! "$IGN_BIN" --profile "$IGN_REHEARSAL_PROFILE" webdev deploy --with-tag-delete \
           "${repo_args[@]}" --tag-delete-user-source "$IGN_TAG_DELETE_USER_SOURCE" \
           --tag-delete-role "$IGN_TAG_DELETE_ROLE" --json \
@@ -839,8 +905,12 @@ runs:
         art="$root/ign-artifacts"
         # A refusal, a failed copy, anything that makes this step exit non-zero removes
         # the staging directory first: what is left on disk is never a partial artifact.
-        trap 'rc=$?; if [ "$rc" -ne 0 ]; then rm -rf "$art"; fi' EXIT
-        rm -rf "$art"
+        # Each listing goes to a file outside the staging directory and is read only
+        # after find succeeded: a find that fails stops the step instead of staging an
+        # artifact from a short list.
+        list="$root/ign-stage-list"
+        trap 'rc=$?; rm -f "$list"; if [ "$rc" -ne 0 ]; then rm -rf "$art"; fi' EXIT
+        rm -rf "$art" "$list"
         mkdir -p "$art"
         marker="$out/.rehearse-start"
         # >>> shared:trust-marker
@@ -858,18 +928,22 @@ runs:
         run_dir=""
         if [ "$started" = true ] && [ -d "$base" ] && [ ! -L "$base" ]; then
           records=()
+          find "$base" -mindepth 3 -maxdepth 3 -type f -path '*/rehearsals/*' -newer "$marker" -print0 > "$list" \
+            || fail "refusing to upload: could not list the rehearsal records below $base"
           while IFS= read -r -d '' f; do
             records+=("$f")
-          done < <(find "$base" -mindepth 3 -maxdepth 3 -type f -path '*/rehearsals/*' -newer "$marker" -print0)
+          done < "$list"
           if [ "${#records[@]}" -gt 1 ]; then
             printf '%s\n' "${records[@]}"
             fail "refusing to upload: the rehearsal left more than one record"
           fi
           if [ "${#records[@]}" -eq 1 ]; then record="${records[0]}"; fi
           dirs=()
+          find "$base" -mindepth 2 -maxdepth 2 -type d ! -name rehearsals -newer "$marker" -print0 > "$list" \
+            || fail "refusing to upload: could not list the run directories below $base"
           while IFS= read -r -d '' d; do
             dirs+=("$d")
-          done < <(find "$base" -mindepth 2 -maxdepth 2 -type d ! -name rehearsals -newer "$marker" -print0)
+          done < "$list"
           if [ "${#dirs[@]}" -gt 1 ]; then
             printf '%s\n' "${dirs[@]}"
             fail "refusing to upload: the rehearsal left more than one run directory"
@@ -898,7 +972,10 @@ runs:
         for f in rehearse.stdout.json rehearse.stderr.json; do
           if [ -f "$out/$f" ] && [ ! -L "$out/$f" ]; then cp "$out/$f" "$art/$f"; fi
         done
-        bad="$(find "$art" -mindepth 1 ! -type d ! -type f -print)"
+        bad="$(find "$art" -mindepth 1 ! -type d ! -type f -print)" \
+          || fail "refusing to upload: could not list the artifact staging directory"
+        find "$art" -mindepth 1 -type f -print0 > "$list" \
+          || fail "refusing to upload: could not list the artifact staging directory"
         while IFS= read -r -d '' f; do
           rel="${f#"$art"/}"
           case "$rel" in
@@ -907,7 +984,7 @@ runs:
               if ! [[ "$rel" =~ $rec_re ]]; then bad="$bad"$'\n'"$rel"; fi
               ;;
           esac
-        done < <(find "$art" -mindepth 1 -type f -print0)
+        done < "$list"
         if [ -n "$bad" ]; then
           echo "::error::refusing to upload: unexpected entries in the artifact staging directory"
           echo "$bad"
@@ -1045,9 +1122,10 @@ runs:
             headline = prefix + ' is green but its record is not in the artifact at deploy/<gateway>/rehearsals/' + id + '.json; the apply cannot use it';
           } else if ((exitRaw === '' || !/^[0-9]+$/.test(exitRaw)) && !started) {
             // The tagDelete install runs before ign and writes the rehearsal gateway: a
-            // status read that fails after a good webdev deploy leaves it changed.
+            // status read that fails after a good webdev deploy leaves it changed, and a
+            // cancelled install may have written before it stopped.
             const tdOutcome = str(env.IGN_TAG_DELETE_OUTCOME);
-            const tdTouched = tdOutcome === 'failure' || (tdOutcome === 'success' && str(env.IGN_TAG_DELETE_ENABLED) === 'true');
+            const tdTouched = tdOutcome === 'failure' || tdOutcome === 'cancelled' || (tdOutcome === 'success' && str(env.IGN_TAG_DELETE_ENABLED) === 'true');
             headline = prefix + ' did not start (not_started): a step before ign failed or was cancelled (see the job log); nothing was rehearsed and the production gateway was not written' +
               (tdTouched ? '; the tagDelete install may already have changed the rehearsal gateway' : ', nor was the rehearsal gateway');
           } else if (exitRaw === '' || !/^[0-9]+$/.test(exitRaw)) {

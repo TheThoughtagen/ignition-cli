@@ -308,6 +308,16 @@ fn render_human(out: &ActionOutput, profile: Option<&str>) {
         ActionOutput::DeployRollback(result) => render_deploy_rollback_human(result),
         ActionOutput::DeployProjects(result) => render_deploy_projects_human(result),
         ActionOutput::DeployRehearsal(result) => render_deploy_rehearsal_human(result),
+        ActionOutput::DeployRehearsalTarget(result) => {
+            println!(
+                "rehearsal target {} ({}) for env {}: gateway {} reports {} and redundancy role Independent; nothing was written",
+                escape_control(&result.rehearsal_env),
+                escape_control(&result.target_file),
+                escape_control(&result.env),
+                escape_control(&result.gateway),
+                escape_control(&result.gateway_name),
+            );
+        }
         ActionOutput::ApiCall(result) => render_api_call_human(result),
         ActionOutput::LicenseStatus(result) => render_license_status_human(result),
         ActionOutput::RedundancyStatus(result) => render_redundancy_status_human(result),

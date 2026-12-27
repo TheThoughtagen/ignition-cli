@@ -136,6 +136,28 @@ runs:
       run: |
         # >>> body:apply-handoff
         set -euo pipefail
+        fail() { echo "::error::$*"; exit 1; }
+        # The reset below clears ign-out and ign-artifacts below RUNNER_TEMP, where the
+        # rehearse action stages its artifact. A rehearsal-artifact at or below either
+        # is refused here, before the reset, so it is still there to copy elsewhere.
+        art_cleared=""
+        if [ -n "$IGN_REHEARSAL_ARTIFACT" ]; then
+          art_tmp="$RUNNER_TEMP"
+          art_in="$IGN_REHEARSAL_ARTIFACT"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            art_tmp="$(cygpath -u "$art_tmp")"
+            art_in="$(cygpath -u "$art_in")"
+          fi
+          if art_tmp="$(cd -- "$art_tmp" 2> /dev/null && pwd -P)" \
+            && art_in="$(cd -- "$art_in" 2> /dev/null && pwd -P)"; then
+            case "$art_in/" in
+              "$art_tmp/ign-out/"*|"$art_tmp/ign-artifacts/"*) art_cleared=yes ;;
+            esac
+          fi
+        fi
+        if [ -n "$art_cleared" ]; then
+          fail "rehearsal-artifact is at or below runner.temp/ign-artifacts or runner.temp/ign-out, which this action clears before it starts (the rehearse action stages its artifact there); download or copy the rehearsal artifact to another directory, such as runner.temp/rehearsal, and pass that; nothing was applied"
+        fi
         # >>> shared:reset-state
         # A self-hosted runner keeps its files between runs, and one job can run this
         # action more than once. Before any check that can fail, remove what an earlier
@@ -150,7 +172,6 @@ runs:
         nonce="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
         echo "nonce=$nonce" >> "$GITHUB_OUTPUT"
         # <<< shared:reset-state
-        fail() { echo "::error::$*"; exit 1; }
         [[ "$IGN_ARTIFACT_SHA256" =~ ^[0-9a-f]{64}$ ]] \
           || fail "the artifact-sha256 input is not the 64 lowercase hex artifact_sha256 output of the check job; nothing was applied"
         [[ "$IGN_CHECKED_TARGETS_SHA" =~ ^[0-9a-f]{40}$ ]] \
@@ -430,16 +451,41 @@ runs:
         set -euo pipefail
         fail() { echo "::error::$*"; exit 1; }
         name_re='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+        # >>> shared:url-ok
+        # Every request to a gateway carries its profile's credential, so a gateway URL is
+        # https, or plain http only to a loopback host (localhost, 127.0.0.0/8, [::1]),
+        # the rule ign holds the tagDelete caller pair to. No user information, and no
+        # whitespace, quotes, backslashes or control characters. A loopback address may
+        # be written in any form ign's URL parser reads as one: [::1] with its zero
+        # groups written out or compressed, and 127 followed by one to three decimal
+        # parts (127.1 is 127.0.0.1). Octal and hex forms are refused.
         url_ok() {
-          case "$1" in
-            http://*|https://*) ;;
-            *) return 1 ;;
-          esac
+          local rest authority host
           case "$1" in
             *[[:space:][:cntrl:]\"\'\\]*) return 1 ;;
           esac
-          return 0
+          case "$1" in
+            https://*|http://*) ;;
+            *) return 1 ;;
+          esac
+          rest="${1#*://}"
+          authority="${rest%%[/?#]*}"
+          case "$authority" in
+            *@*) return 1 ;;
+          esac
+          case "$1" in
+            https://*) return 0 ;;
+          esac
+          if [[ "$authority" == \[* ]]; then
+            host="${authority%%]*}]"
+          else
+            host="${authority%%:*}"
+          fi
+          host="$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"
+          [ "$host" = localhost ] || [[ "$host" =~ ^\[[0:]*:0*1\]$ ]] \
+            || [[ "$host" =~ ^127(\.[0-9]+){1,3}$ ]]
         }
+        # <<< shared:url-ok
         case "$IGN_SSL_VERIFY" in
           true|false) ;;
           *) fail "ssl-verify must be exactly true or false" ;;
@@ -452,7 +498,7 @@ runs:
               fail "${pair,,}-profile and ${pair,,}-url must be given together"
             fi
             [[ "${!pname}" =~ $name_re ]] || fail "${pair,,}-profile must match $name_re"
-            url_ok "${!purl}" || fail "${pair,,}-url must be an http(s) URL without whitespace, quotes, backslashes or control characters"
+            url_ok "${!purl}" || fail "${pair,,}-url must be an https URL, or http to a loopback host, without user information, whitespace, quotes, backslashes or control characters (every request carries the credential)"
           fi
         done
         if [ -n "$IGN_BACKUP_PROFILE" ] && [ "$IGN_BACKUP_PROFILE" = "$IGN_MASTER_PROFILE" ]; then
@@ -695,6 +741,17 @@ runs:
           if [ -L "$ign_dir" ] || [ -L "$ign_dir/deploy" ]; then
             fail "$repo/.ign or $repo/.ign/deploy is a symlink; nothing was applied"
           fi
+          # The copy writes into .ign/deploy of the project checkout: a symlink the
+          # project repo holds there would carry it outside. Fail closed, as above.
+          if [ -d "$ign_dir/deploy" ]; then
+            if ! odd="$(find "$ign_dir/deploy" ! -type d ! -type f -print)"; then
+              fail "could not list $repo/.ign/deploy; nothing was applied"
+            fi
+            if [ -n "$odd" ]; then
+              echo "$odd"
+              fail "$repo/.ign/deploy holds a symlink or another entry that is not a plain file or directory; nothing was applied"
+            fi
+          fi
           mkdir -p "$ign_dir/deploy" || fail "could not create $repo/.ign/deploy; nothing was applied"
           cp -R -- "$art_src/deploy/." "$ign_dir/deploy/" \
             || fail "could not copy the rehearsal-artifact's deploy tree into $repo/.ign/deploy; nothing was applied"
@@ -719,7 +776,7 @@ runs:
 
     - name: Stage deploy records
       id: stage
-      if: always()
+      if: always() && steps.state.outcome == 'success'
       shell: bash
       env:
         IGN_STATE_NONCE: ${{ steps.state.outputs.nonce }}
@@ -732,7 +789,12 @@ runs:
         if [ "$RUNNER_OS" = "Windows" ]; then root="$(cygpath -u "$RUNNER_TEMP")"; fi
         out="$root/ign-out"
         art="$root/ign-artifacts"
-        rm -rf "$art"
+        # The run-directory listing goes to a file outside the staging directory and is
+        # read only after find succeeded: a find that fails stops the step, and the
+        # staging directory is removed, instead of staging records from a short list.
+        list="$root/ign-stage-list"
+        trap 'rc=$?; rm -f "$list"; if [ "$rc" -ne 0 ]; then rm -rf "$art"; fi' EXIT
+        rm -rf "$art" "$list"
         mkdir -p "$art"
         marker="$out/.apply-start"
         # >>> shared:trust-marker
@@ -751,6 +813,10 @@ runs:
         id_re='^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}$'
         run_ids=()
         if [ "$started" = true ] && [ -d "$base" ]; then
+          if ! find "$base" -mindepth 2 -maxdepth 2 -type d -newer "$marker" > "$list"; then
+            echo "::error::refusing to upload: could not list the run directories below $base"
+            exit 1
+          fi
           while IFS= read -r d; do
             if [ -L "$d" ]; then continue; fi
             gw="$(basename "$(dirname "$d")")"
@@ -761,7 +827,7 @@ runs:
             for f in run.json result.json events.ndjson; do
               if [ -f "$d/$f" ] && [ ! -L "$d/$f" ]; then cp "$d/$f" "$dest/$f"; fi
             done
-          done < <(find "$base" -mindepth 2 -maxdepth 2 -type d -newer "$marker")
+          done < "$list"
         fi
         # The run directory this apply wrote: the single one newer than the start marker.
         # The report names it when ign did not return, so an interrupted run can be undone
@@ -783,7 +849,7 @@ runs:
         # <<< body:stage
 
     - name: Upload deploy records
-      if: always()
+      if: always() && steps.stage.outcome == 'success'
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: ${{ steps.artifact.outputs.name }}

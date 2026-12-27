@@ -975,11 +975,14 @@ pub enum DeployCommand {
         /// imported. Deletes and re-creates the owned tag providers on the
         /// rehearsal gateway, so it asks for confirmation (`--yes`). Prints
         /// the rehearsal id and writes a record an apply can name with
-        /// `--rehearsal`; a red rehearsal exits 6
+        /// `--rehearsal`; a red rehearsal exits 6. With `--check` it runs
+        /// only the rehearsal target's checks, reads both gateways' names and
+        /// the rehearsal gateway's redundancy role (GET requests, no host
+        /// login, no plan) and writes nothing
         #[arg(
             long,
             value_name = "REHEARSAL_ENV",
-            conflicts_with_all = ["check", "rehearsal", "artifact_sha256"]
+            conflicts_with_all = ["rehearsal", "artifact_sha256"]
         )]
         rehearse: Option<String>,
         /// The id of a green rehearsal of the same inputs (`--rehearse`).
