@@ -5437,6 +5437,20 @@ fn actions_reset_their_state_and_trust_only_their_own_marker() {
         }
         let code = code_of(&run_block(first).expect("a script"));
         let removed = code.find("rm -rf -- ").expect("the reset");
+        // One refusal comes first: a rehearsal-artifact the reset would delete.
+        // It mints no nonce, so nothing an earlier run left is trusted.
+        let code = match code.find("if [ -n \"$art_cleared\" ]; then") {
+            Some(at) if path == APPLY_ACTION => {
+                let end = code[at..].find("fi").expect("its end") + at;
+                assert!(
+                    end < removed,
+                    "{path}: the overlap refusal precedes the reset"
+                );
+                format!("{}{}", &code[..at], &code[end..])
+            }
+            _ => code,
+        };
+        let removed = code.find("rm -rf -- ").expect("the reset");
         if let Some(check) = code.find("fail ") {
             assert!(
                 removed < check,
@@ -5884,6 +5898,18 @@ fn actions_refuse_cleartext_http_to_a_remote_gateway() {
         ("http://127.0.0.1:8088/", true),
         ("http://127.1.2.3", true),
         ("http://[::1]:8088", true),
+        ("http://[0:0:0:0:0:0:0:1]:8088", true),
+        ("http://[0::1]", true),
+        ("http://[0000::0001]:8088", true),
+        ("http://127.1:8088", true),
+        ("http://127.0.1", true),
+        ("http://127", false),
+        ("http://[::2]", false),
+        ("http://[1::1]", false),
+        ("http://[::ffff:127.0.0.1]", false),
+        ("http://0177.0.0.1", false),
+        ("http://0x7f.0.0.1", false),
+        ("http://127.0.0.1.5", false),
         ("http://127.0.0.1.example.com", false),
         ("http://localhost.example.com", false),
         ("http://user@localhost", false),
@@ -6045,15 +6071,28 @@ fn deploy_apply_workflow_stage_ignores_a_marker_it_did_not_write() {
 
 /// The apply's first step clears ign-out and ign-artifacts below RUNNER_TEMP,
 /// where the rehearse action stages its artifact. A rehearsal-artifact at or
-/// below either is refused with that reason, not reported missing after the
-/// reset deleted it; one elsewhere below RUNNER_TEMP passes untouched.
+/// below either is refused with that reason before the reset runs, so the
+/// artifact is still there to copy elsewhere, also when the rehearsal id is
+/// missing; one elsewhere below RUNNER_TEMP passes untouched. A refused first
+/// step skips the stage step (which clears ign-artifacts) and so the upload.
 #[cfg(unix)]
 #[test]
 fn apply_action_refuses_a_rehearsal_artifact_its_reset_clears() {
     let text = repo_file(APPLY_ACTION);
     let script = run_block(steps_of(&text).first().expect("a first step")).expect("a script");
     let id = "20261015T142233Z-a1b2c3";
-    let run_state = |dir: &Path, artifact: &str| {
+    let steps = steps_of(&text);
+    assert!(
+        step_named(&steps, "Stage deploy records")
+            .contains("if: always() && steps.state.outcome == 'success'"),
+        "a refused first step skips the stage step"
+    );
+    assert!(
+        step_named(&steps, "Upload deploy records")
+            .contains("if: always() && steps.stage.outcome == 'success'"),
+        "only a staged artifact is uploaded"
+    );
+    let run_state = |dir: &Path, artifact: &str, with_id: bool| {
         let output = dir.join("github_output");
         std::fs::write(&output, "").expect("output");
         let mut cmd = std::process::Command::new("bash");
@@ -6071,7 +6110,7 @@ fn apply_action_refuses_a_rehearsal_artifact_its_reset_clears() {
             .env("IGN_CHECKED_TARGETS_SHA", "b".repeat(40))
             .env("IGN_MASTER_TOKEN", "t")
             .env("IGN_ALLOW_DOWNGRADE", "false")
-            .env("IGN_REHEARSAL_ID", id)
+            .env("IGN_REHEARSAL_ID", if with_id { id } else { "" })
             .env("IGN_REHEARSAL_ARTIFACT", artifact);
         for var in [
             "IGN_TAGS_SHA256",
@@ -6086,21 +6125,26 @@ fn apply_action_refuses_a_rehearsal_artifact_its_reset_clears() {
         }
         cmd.output().expect("bash")
     };
-    for (rel, refused) in [
-        ("ign-artifacts", true),
-        ("ign-out/sub", true),
-        ("rehearsal", false),
+    for (rel, refused, with_id) in [
+        ("ign-artifacts", true, true),
+        ("ign-out/sub", true, true),
+        ("ign-artifacts", true, false),
+        ("rehearsal", false, true),
     ] {
         let dir = tempfile::tempdir().expect("tempdir");
         let record = dir.path().join(rel).join("deploy/gw/rehearsals");
         std::fs::create_dir_all(&record).expect("mkdir");
         std::fs::write(record.join(format!("{id}.json")), "{}").expect("record");
         let artifact = dir.path().join(rel);
-        let out = run_state(dir.path(), artifact.to_str().expect("utf-8"));
+        let out = run_state(dir.path(), artifact.to_str().expect("utf-8"), with_id);
         let log = String::from_utf8_lossy(&out.stdout).to_string();
         if refused {
             assert!(!out.status.success(), "{rel}: {log}");
             assert!(log.contains("clears"), "{rel}: {log}");
+            assert!(
+                record.join(format!("{id}.json")).exists(),
+                "{rel}: the refusal leaves the artifact in place"
+            );
         } else {
             assert!(out.status.success(), "{rel}: {log}");
             assert!(record.join(format!("{id}.json")).exists(), "{rel}");

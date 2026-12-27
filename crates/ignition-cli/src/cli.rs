@@ -976,9 +976,9 @@ pub enum DeployCommand {
         /// rehearsal gateway, so it asks for confirmation (`--yes`). Prints
         /// the rehearsal id and writes a record an apply can name with
         /// `--rehearsal`; a red rehearsal exits 6. With `--check` it runs
-        /// only the rehearsal target's checks and both gateways' name and
-        /// redundancy-role reads (GET requests, no host login, no plan) and
-        /// writes nothing
+        /// only the rehearsal target's checks, reads both gateways' names and
+        /// the rehearsal gateway's redundancy role (GET requests, no host
+        /// login, no plan) and writes nothing
         #[arg(
             long,
             value_name = "REHEARSAL_ENV",

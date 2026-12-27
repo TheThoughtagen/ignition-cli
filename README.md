@@ -5874,8 +5874,8 @@ profile URL is one of the production target's. A project that lists no
 `tag_providers`, and a plan that changes nothing, are `invalid_input`.
 
 **Checking the rehearsal target alone.** `--rehearse <REHEARSAL_ENV> --check`
-runs only those target checks and the `gateway-info` and redundancy reads of
-both gateways, with GET requests, no host login and no plan, and writes
+runs only those target checks, reads both gateways' names from `gateway-info`
+and the rehearsal gateway's redundancy role, with GET requests, no host login and no plan, and writes
 nothing. It refuses `rehearsal_target_invalid` as the rehearsal does;
 otherwise its JSON data is `{env, rehearsal_env, target_file, gateway,
 gateway_name}`. The rehearse action runs it before it installs a `tagDelete`

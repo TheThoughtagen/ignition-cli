@@ -136,9 +136,10 @@ runs:
       run: |
         # >>> body:apply-handoff
         set -euo pipefail
+        fail() { echo "::error::$*"; exit 1; }
         # The reset below clears ign-out and ign-artifacts below RUNNER_TEMP, where the
         # rehearse action stages its artifact. A rehearsal-artifact at or below either
-        # would be gone before the run step reads it: note that here, refuse it below.
+        # is refused here, before the reset, so it is still there to copy elsewhere.
         art_cleared=""
         if [ -n "$IGN_REHEARSAL_ARTIFACT" ]; then
           art_tmp="$RUNNER_TEMP"
@@ -154,6 +155,9 @@ runs:
             esac
           fi
         fi
+        if [ -n "$art_cleared" ]; then
+          fail "rehearsal-artifact is at or below runner.temp/ign-artifacts or runner.temp/ign-out, which this action clears before it starts (the rehearse action stages its artifact there); download or copy the rehearsal artifact to another directory, such as runner.temp/rehearsal, and pass that; nothing was applied"
+        fi
         # >>> shared:reset-state
         # A self-hosted runner keeps its files between runs, and one job can run this
         # action more than once. Before any check that can fail, remove what an earlier
@@ -168,7 +172,6 @@ runs:
         nonce="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
         echo "nonce=$nonce" >> "$GITHUB_OUTPUT"
         # <<< shared:reset-state
-        fail() { echo "::error::$*"; exit 1; }
         [[ "$IGN_ARTIFACT_SHA256" =~ ^[0-9a-f]{64}$ ]] \
           || fail "the artifact-sha256 input is not the 64 lowercase hex artifact_sha256 output of the check job; nothing was applied"
         [[ "$IGN_CHECKED_TARGETS_SHA" =~ ^[0-9a-f]{40}$ ]] \
@@ -192,9 +195,6 @@ runs:
         if [ -n "$IGN_REHEARSAL_ID" ] || [ -n "$IGN_REHEARSAL_ARTIFACT" ]; then
           if [ -z "$IGN_REHEARSAL_ID" ] || [ -z "$IGN_REHEARSAL_ARTIFACT" ]; then
             fail "rehearsal-id and rehearsal-artifact must be given together; nothing was applied"
-          fi
-          if [ -n "$art_cleared" ]; then
-            fail "rehearsal-artifact is at or below runner.temp/ign-artifacts or runner.temp/ign-out, which this action clears before it starts (the rehearse action stages its artifact there); download or copy the rehearsal artifact to another directory, such as runner.temp/rehearsal, and pass that; nothing was applied"
           fi
           # RunId::generate_at in crates/ignition-core/src/deploy/apply/run_store.rs mints every
           # rehearsal id: format "{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}Z-" then three random
@@ -455,7 +455,10 @@ runs:
         # Every request to a gateway carries its profile's credential, so a gateway URL is
         # https, or plain http only to a loopback host (localhost, 127.0.0.0/8, [::1]),
         # the rule ign holds the tagDelete caller pair to. No user information, and no
-        # whitespace, quotes, backslashes or control characters.
+        # whitespace, quotes, backslashes or control characters. A loopback address may
+        # be written in any form ign's URL parser reads as one: [::1] with its zero
+        # groups written out or compressed, and 127 followed by one to three decimal
+        # parts (127.1 is 127.0.0.1). Octal and hex forms are refused.
         url_ok() {
           local rest authority host
           case "$1" in
@@ -479,8 +482,8 @@ runs:
             host="${authority%%:*}"
           fi
           host="$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"
-          [ "$host" = localhost ] || [ "$host" = "[::1]" ] \
-            || [[ "$host" =~ ^127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]
+          [ "$host" = localhost ] || [[ "$host" =~ ^\[[0:]*:0*1\]$ ]] \
+            || [[ "$host" =~ ^127(\.[0-9]+){1,3}$ ]]
         }
         # <<< shared:url-ok
         case "$IGN_SSL_VERIFY" in
@@ -773,7 +776,7 @@ runs:
 
     - name: Stage deploy records
       id: stage
-      if: always()
+      if: always() && steps.state.outcome == 'success'
       shell: bash
       env:
         IGN_STATE_NONCE: ${{ steps.state.outputs.nonce }}
@@ -846,7 +849,7 @@ runs:
         # <<< body:stage
 
     - name: Upload deploy records
-      if: always()
+      if: always() && steps.stage.outcome == 'success'
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: ${{ steps.artifact.outputs.name }}

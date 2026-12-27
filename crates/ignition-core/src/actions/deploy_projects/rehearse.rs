@@ -546,9 +546,10 @@ async fn check_reported_names(
 
 /// The rehearsal's safety checks alone (`deploy projects --rehearse <R>
 /// --check`): [`check_rehearsal_target`] over the target files, then the
-/// names and role both gateways report. GET requests only, no host login and
-/// no plan. The rehearse action runs it before it writes anything to the
-/// rehearsal gateway, such as the tagDelete route.
+/// names both gateways report and the rehearsal gateway's redundancy role.
+/// GET requests only, no host login and no plan. The rehearse action runs
+/// it before it writes anything to the rehearsal gateway, such as the
+/// tagDelete route.
 pub async fn check_rehearsal_gateways(
     env: &Target,
     env_urls: &[String],

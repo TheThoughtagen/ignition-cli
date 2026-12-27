@@ -397,7 +397,10 @@ runs:
         # Every request to a gateway carries its profile's credential, so a gateway URL is
         # https, or plain http only to a loopback host (localhost, 127.0.0.0/8, [::1]),
         # the rule ign holds the tagDelete caller pair to. No user information, and no
-        # whitespace, quotes, backslashes or control characters.
+        # whitespace, quotes, backslashes or control characters. A loopback address may
+        # be written in any form ign's URL parser reads as one: [::1] with its zero
+        # groups written out or compressed, and 127 followed by one to three decimal
+        # parts (127.1 is 127.0.0.1). Octal and hex forms are refused.
         url_ok() {
           local rest authority host
           case "$1" in
@@ -421,8 +424,8 @@ runs:
             host="${authority%%:*}"
           fi
           host="$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"
-          [ "$host" = localhost ] || [ "$host" = "[::1]" ] \
-            || [[ "$host" =~ ^127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]
+          [ "$host" = localhost ] || [[ "$host" =~ ^\[[0:]*:0*1\]$ ]] \
+            || [[ "$host" =~ ^127(\.[0-9]+){1,3}$ ]]
         }
         # <<< shared:url-ok
         case "$IGN_SSL_VERIFY" in
