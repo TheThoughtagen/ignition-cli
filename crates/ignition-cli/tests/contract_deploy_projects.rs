@@ -5943,6 +5943,106 @@ fn workflows_hold_gateway_urls_to_the_actions_rule() {
     );
 }
 
+/// The deploy-apply workflow runs ign with the apply action's environment
+/// block (the tagDelete caller pair is never taken from the runner, 26-REVIEW
+/// IN-04), and the deploy-plan workflow with the same block. Its stage step
+/// trusts the start marker only when this run's run step wrote it, with the
+/// apply action's trust-marker block and the run step's nonce and outcome.
+#[test]
+fn deploy_workflows_keep_the_apply_actions_env_and_trust_marker() {
+    let dedent = |block: String| -> Vec<String> {
+        block.lines().map(|l| l.trim_start().to_string()).collect()
+    };
+    let action = repo_file(APPLY_ACTION);
+    for path in [
+        ".github/workflows/deploy-plan.yml",
+        ".github/workflows/deploy-apply.yml",
+    ] {
+        assert_eq!(
+            dedent(shared_block(&repo_file(path), "ign-env")),
+            dedent(shared_block(&action, "ign-env")),
+            "{path}: shared:ign-env"
+        );
+    }
+    let apply = repo_file(".github/workflows/deploy-apply.yml");
+    assert_eq!(
+        dedent(shared_block(&apply, "trust-marker")),
+        dedent(shared_block(&action, "trust-marker")),
+        "deploy-apply.yml: shared:trust-marker"
+    );
+    let steps = steps_of(&apply);
+    let stage = step_named(&steps, "Stage deploy records");
+    assert!(
+        stage.contains("IGN_STATE_NONCE: ${{ steps.run.outputs.nonce }}")
+            && stage.contains("IGN_RUN_OUTCOME: ${{ steps.run.outcome }}"),
+        "the stage step reads the run step's nonce and outcome: {stage}"
+    );
+    assert!(
+        !run_block(step_named(&steps, "Run ign deploy apply"))
+            .expect("a script")
+            .contains("touch \"$out/.apply-start\""),
+        "the run step writes its nonce into the marker, not an empty file"
+    );
+}
+
+/// A start marker that this run's run step did not write (another nonce, or
+/// a skipped run step) never makes the run directories below it this run's:
+/// the deploy-apply workflow's stage step stages none of them.
+#[cfg(unix)]
+#[test]
+fn deploy_apply_workflow_stage_ignores_a_marker_it_did_not_write() {
+    let id = "20261015T142233Z-a1b2c3";
+    let apply = repo_file(".github/workflows/deploy-apply.yml");
+    let script =
+        run_block(step_named(&steps_of(&apply), "Stage deploy records")).expect("a script");
+    for (marker_nonce, outcome, staged) in [
+        (NONCE, "success", true),
+        ("another-run", "success", false),
+        (NONCE, "skipped", false),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out_dir = dir.path().join("ign-out");
+        std::fs::create_dir_all(&out_dir).expect("mkdir");
+        let marker = out_dir.join(".apply-start");
+        std::fs::write(&marker, format!("{marker_nonce}\n")).expect("marker");
+        let touched = std::process::Command::new("touch")
+            .args(["-t", "202001010000"])
+            .arg(&marker)
+            .status()
+            .expect("touch");
+        assert!(touched.success());
+        let run = dir.path().join("sub/.ign/deploy/gw").join(id);
+        std::fs::create_dir_all(&run).expect("mkdir");
+        std::fs::write(run.join("run.json"), "{}").expect("run.json");
+        let done = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .current_dir(dir.path())
+            .env("RUNNER_TEMP", dir.path())
+            .env("RUNNER_OS", "Linux")
+            .env("IGN_REPO_DIR", "sub")
+            .env("IGN_STATE_NONCE", NONCE)
+            .env("IGN_RUN_OUTCOME", outcome)
+            .output()
+            .expect("bash");
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&done.stdout),
+            String::from_utf8_lossy(&done.stderr)
+        );
+        assert!(done.status.success(), "{marker_nonce}/{outcome}: {log}");
+        assert_eq!(
+            dir.path()
+                .join("ign-artifacts/gw")
+                .join(id)
+                .join("run.json")
+                .exists(),
+            staged,
+            "{marker_nonce}/{outcome}: {log}"
+        );
+    }
+}
+
 /// The apply's first step clears ign-out and ign-artifacts below RUNNER_TEMP,
 /// where the rehearse action stages its artifact. A rehearsal-artifact at or
 /// below either is refused with that reason, not reported missing after the

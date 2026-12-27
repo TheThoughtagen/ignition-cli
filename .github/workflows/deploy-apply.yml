@@ -386,6 +386,11 @@ jobs:
           while IFS= read -r v; do
             unset "$v"
           done < <(compgen -v IGNITION_TOKEN_ || true)
+          # The tagDelete caller pair (26-REVIEW IN-04): never taken from the
+          # runner's environment.
+          while IFS= read -r v; do
+            unset "$v"
+          done < <(compgen -v IGNITION_TAG_DELETE_ || true)
           if [ "$RUNNER_OS" = "Windows" ]; then
             sysroot="$(cygpath -u "${SYSTEMROOT:-C:/Windows}")"
             PATH="$sysroot/System32/OpenSSH:$PATH"
@@ -448,7 +453,12 @@ jobs:
           fi
           targets_args=()
           if [ -n "${IGN_TARGETS_DIR:-}" ]; then targets_args=(--targets "$IGN_TARGETS_DIR"); fi
-          touch "$out/.apply-start"
+          # This run's nonce goes to the step output first, then into the start marker:
+          # the stage step trusts the marker only when it holds that nonce, so a marker an
+          # earlier run left behind never makes its run directories this run's.
+          nonce="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+          echo "nonce=$nonce" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$nonce" > "$out/.apply-start"
           set +e
           "$IGN_BIN" deploy apply --env "$IGN_ENV" --repo "$IGN_REPO_DIR" ${targets_args[@]+"${targets_args[@]}"} --yes --json \
             --plan-sha256 "$IGN_PLAN_SHA256" \
@@ -465,6 +475,8 @@ jobs:
         shell: bash
         env:
           IGN_REPO_DIR: ${{ inputs.repo-dir }}
+          IGN_STATE_NONCE: ${{ steps.run.outputs.nonce }}
+          IGN_RUN_OUTCOME: ${{ steps.run.outcome }}
         run: |
           # >>> body:stage
           set -euo pipefail
@@ -480,8 +492,18 @@ jobs:
           rm -rf "$art" "$list"
           mkdir -p "$art"
           marker="$out/.apply-start"
+          # >>> shared:trust-marker
+          # The marker counts only when the run step of this invocation wrote it: it holds
+          # this invocation's nonce and the run step was not skipped. A marker an earlier
+          # invocation left behind never makes its run directories this run's.
+          started=false
+          if [ "${IGN_RUN_OUTCOME:-}" != skipped ] && [ -n "${IGN_STATE_NONCE:-}" ] \
+            && [ -f "$marker" ] && [ ! -L "$marker" ] && [ "$(cat -- "$marker")" = "$IGN_STATE_NONCE" ]; then
+            started=true
+          fi
+          # <<< shared:trust-marker
           base="$IGN_REPO_DIR/.ign/deploy"
-          if [ -f "$marker" ] && [ -d "$base" ]; then
+          if [ "$started" = true ] && [ -d "$base" ]; then
             if ! find "$base" -mindepth 2 -maxdepth 2 -type d -newer "$marker" > "$list"; then
               echo "::error::refusing to upload: could not list the run directories below $base"
               exit 1
