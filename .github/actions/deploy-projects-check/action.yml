@@ -229,6 +229,8 @@ runs:
           # `read:`) or flow style (`read: {user: r, key_env: X, home: ...}`).
           names="$(awk '
             function unq(v) {
+              # v starts after the spaces that follow the colon: a comment there is the whole value
+              sub(/^#.*$/, "", v)
               sub(/[[:space:]]+#.*$/, "", v)
               sub(/[[:space:]]+$/, "", v)
               if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)

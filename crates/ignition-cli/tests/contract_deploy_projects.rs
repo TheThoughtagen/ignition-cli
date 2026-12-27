@@ -6577,6 +6577,14 @@ fn check_key_env_step_resolves_the_name() {
             "",
             Some("FLOW"),
         ),
+        // a comment after `read:` still opens the block
+        (
+            Some(read(
+                "      read: # read-only login\n        user: r\n        key_env: CMT\n        home: /h\n",
+            )),
+            "IN",
+            Some("CMT"),
+        ),
         (
             Some(format!(
                 "{}  backup:\n    ssh:\n      read:\n        key_env: A\n",
