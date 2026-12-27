@@ -5573,6 +5573,22 @@ fn rehearse_not_started_names_the_tag_delete_install() {
         report.contains("the tagDelete install may already have changed the rehearsal gateway"),
         "{report}"
     );
+    // A cancelled install may have written before it was stopped: only a
+    // successful install that installed nothing, or a skipped one, is clean.
+    let touched = report
+        .lines()
+        .find(|l| l.contains("const tdTouched = "))
+        .expect("the tdTouched rule");
+    for outcome in ["'failure'", "'cancelled'"] {
+        assert!(
+            touched.contains(&format!("tdOutcome === {outcome}")),
+            "{outcome}: {touched}"
+        );
+    }
+    assert!(
+        touched.contains("(tdOutcome === 'success' && str(env.IGN_TAG_DELETE_ENABLED) === 'true')"),
+        "{touched}"
+    );
 }
 
 /// The four deploy-projects actions, as `(path, text)`.

@@ -1080,9 +1080,10 @@ runs:
             headline = prefix + ' is green but its record is not in the artifact at deploy/<gateway>/rehearsals/' + id + '.json; the apply cannot use it';
           } else if ((exitRaw === '' || !/^[0-9]+$/.test(exitRaw)) && !started) {
             // The tagDelete install runs before ign and writes the rehearsal gateway: a
-            // status read that fails after a good webdev deploy leaves it changed.
+            // status read that fails after a good webdev deploy leaves it changed, and a
+            // cancelled install may have written before it stopped.
             const tdOutcome = str(env.IGN_TAG_DELETE_OUTCOME);
-            const tdTouched = tdOutcome === 'failure' || (tdOutcome === 'success' && str(env.IGN_TAG_DELETE_ENABLED) === 'true');
+            const tdTouched = tdOutcome === 'failure' || tdOutcome === 'cancelled' || (tdOutcome === 'success' && str(env.IGN_TAG_DELETE_ENABLED) === 'true');
             headline = prefix + ' did not start (not_started): a step before ign failed or was cancelled (see the job log); nothing was rehearsed and the production gateway was not written' +
               (tdTouched ? '; the tagDelete install may already have changed the rehearsal gateway' : ', nor was the rehearsal gateway');
           } else if (exitRaw === '' || !/^[0-9]+$/.test(exitRaw)) {
