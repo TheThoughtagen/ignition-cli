@@ -5761,16 +5761,19 @@ fn apply_action_symlink_guard_fails_closed() {
     let script = format!(
         "set -uo pipefail\nfail() {{ echo \"::error::$*\"; exit 1; }}\nRUNNER_OS=Linux\n{guard}\necho passed\n"
     );
-    let run_guard = |dir: &Path| {
-        std::process::Command::new("bash")
-            .arg("-c")
+    let run_guard_with = |dir: &Path, path: Option<std::ffi::OsString>| {
+        let mut cmd = std::process::Command::new("bash");
+        cmd.arg("-c")
             .arg(&script)
             .current_dir(dir)
             .env("IGN_REHEARSAL_ARTIFACT", "-art")
-            .env("IGN_REHEARSAL_ID", "20261015T142233Z-a1b2c3")
-            .output()
-            .expect("bash")
+            .env("IGN_REHEARSAL_ID", "20261015T142233Z-a1b2c3");
+        if let Some(path) = path {
+            cmd.env("PATH", path);
+        }
+        cmd.output().expect("bash")
     };
+    let run_guard = |dir: &Path| run_guard_with(dir, None);
     let dir = tempfile::tempdir().expect("tempdir");
     let rehearsals = dir.path().join("-art/deploy/gw/rehearsals");
     std::fs::create_dir_all(&rehearsals).expect("mkdir");
@@ -5791,13 +5794,19 @@ fn apply_action_symlink_guard_fails_closed() {
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("symlink"));
     std::fs::remove_file(&link).expect("rm");
-    // an unreadable directory makes find fail: the guard stops the job
+    // a find that exits non-zero stops the job; a stub find on PATH fails
+    // whatever the test's privileges (mode 000 does not stop root)
     use std::os::unix::fs::PermissionsExt;
-    let locked = dir.path().join("-art/deploy/gw/locked");
-    std::fs::create_dir_all(locked.join("x")).expect("mkdir");
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
-    let out = run_guard(dir.path());
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("chmod back");
+    let bin = tempfile::tempdir().expect("tempdir");
+    let stub = bin.path().join("find");
+    std::fs::write(&stub, "#!/bin/sh\necho 'find: stub failure' >&2\nexit 1\n").expect("stub");
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let mut path = std::ffi::OsString::from(bin.path());
+    if let Some(rest) = std::env::var_os("PATH") {
+        path.push(":");
+        path.push(rest);
+    }
+    let out = run_guard_with(dir.path(), Some(path));
     assert!(!out.status.success(), "a failed find is refused");
     assert!(String::from_utf8_lossy(&out.stdout).contains("could not list"));
 }
