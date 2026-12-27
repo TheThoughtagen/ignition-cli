@@ -7237,6 +7237,11 @@ leaves each action's checkout as it was. `release` is still required: the
 check, rehearse and apply actions give it to `ign` as `--release`, and the
 rollback action only uses it to pick the checkout when `project-ref` is empty.
 
+A gateway URL given to any of the four actions must be `https`, or plain
+`http` only to a loopback host (`localhost`, `127.0.0.0/8`, `[::1]`): the
+profile's token rides every request. Any other URL, or one with user
+information, stops the job before the config is written.
+
 Inputs of the `deploy-projects-check` action:
 
 | Input | Required | Default | Meaning |

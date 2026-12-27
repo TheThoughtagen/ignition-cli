@@ -393,16 +393,38 @@ runs:
         set -euo pipefail
         fail() { echo "::error::$*"; exit 1; }
         name_re='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+        # >>> shared:url-ok
+        # Every request to a gateway carries its profile's credential, so a gateway URL is
+        # https, or plain http only to a loopback host (localhost, 127.0.0.0/8, [::1]),
+        # the rule ign holds the tagDelete caller pair to. No user information, and no
+        # whitespace, quotes, backslashes or control characters.
         url_ok() {
-          case "$1" in
-            http://*|https://*) ;;
-            *) return 1 ;;
-          esac
+          local rest authority host
           case "$1" in
             *[[:space:][:cntrl:]\"\'\\]*) return 1 ;;
           esac
-          return 0
+          case "$1" in
+            https://*|http://*) ;;
+            *) return 1 ;;
+          esac
+          rest="${1#*://}"
+          authority="${rest%%[/?#]*}"
+          case "$authority" in
+            *@*) return 1 ;;
+          esac
+          case "$1" in
+            https://*) return 0 ;;
+          esac
+          if [[ "$authority" == \[* ]]; then
+            host="${authority%%]*}]"
+          else
+            host="${authority%%:*}"
+          fi
+          host="$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"
+          [ "$host" = localhost ] || [ "$host" = "[::1]" ] \
+            || [[ "$host" =~ ^127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]
         }
+        # <<< shared:url-ok
         case "$IGN_SSL_VERIFY" in
           true|false) ;;
           *) fail "ssl-verify must be exactly true or false" ;;
@@ -415,7 +437,7 @@ runs:
               fail "${pair,,}-profile and ${pair,,}-url must be given together"
             fi
             [[ "${!pname}" =~ $name_re ]] || fail "${pair,,}-profile must match $name_re"
-            url_ok "${!purl}" || fail "${pair,,}-url must be an http(s) URL without whitespace, quotes, backslashes or control characters"
+            url_ok "${!purl}" || fail "${pair,,}-url must be an https URL, or http to a loopback host, without user information, whitespace, quotes, backslashes or control characters (every request carries the credential)"
           fi
         done
         if [ -n "$IGN_BACKUP_PROFILE" ] && [ "$IGN_BACKUP_PROFILE" = "$IGN_MASTER_PROFILE" ]; then

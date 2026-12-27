@@ -5842,6 +5842,52 @@ fn apply_action_symlink_guard_fails_closed() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("could not list"));
 }
 
+/// Every action's gateway URLs carry the profile's token: each takes https, or
+/// plain http only to a loopback host (localhost, 127.0.0.0/8, [::1]), with
+/// the same `url_ok`, before any config is written. The README says so.
+#[cfg(unix)]
+#[test]
+fn actions_refuse_cleartext_http_to_a_remote_gateway() {
+    let url_ok = shared_block(&repo_file(APPLY_ACTION), "url-ok");
+    for (path, text) in all_project_actions() {
+        assert_eq!(shared_block(&text, "url-ok"), url_ok, "{path}");
+    }
+    for (url, ok) in [
+        ("https://gateway.example.com:8043", true),
+        ("https://gateway.example.com", true),
+        ("http://gateway.example.com:8088", false),
+        ("http://10.0.0.5:8088", false),
+        ("http://localhost:8088", true),
+        ("http://LOCALHOST", true),
+        ("http://127.0.0.1:8088/", true),
+        ("http://127.1.2.3", true),
+        ("http://[::1]:8088", true),
+        ("http://127.0.0.1.example.com", false),
+        ("http://localhost.example.com", false),
+        ("http://user@localhost", false),
+        ("ftp://localhost", false),
+        ("https://gateway.example.com/a b", false),
+        ("https://gateway.example.com/\"", false),
+    ] {
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "set -euo pipefail\n{url_ok}\nif url_ok \"$1\"; then echo yes; else echo no; fi"
+            ))
+            .arg("url_ok")
+            .arg(url)
+            .output()
+            .expect("bash");
+        let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert_eq!(got, if ok { "yes" } else { "no" }, "{url}");
+    }
+    let readme = repo_file("README.md");
+    assert!(
+        readme.contains("A gateway URL given to any of the four actions must be `https`"),
+        "the README states the transport rule"
+    );
+}
+
 /// The apply's first step clears ign-out and ign-artifacts below RUNNER_TEMP,
 /// where the rehearse action stages its artifact. A rehearsal-artifact at or
 /// below either is refused with that reason, not reported missing after the
