@@ -4025,6 +4025,7 @@ fn route_status_word(status: ignition_core::actions::webdev::RouteStatus) -> &'s
         RouteStatus::AuthGated => "auth_gated",
         RouteStatus::SecretMismatch => "secret_mismatch",
         RouteStatus::VersionMismatch => "version_mismatch",
+        RouteStatus::NotConfigured => "not_configured",
     }
 }
 

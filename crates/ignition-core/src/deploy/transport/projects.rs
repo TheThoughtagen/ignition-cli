@@ -613,7 +613,14 @@ pub fn project_run_writer_for_node(
             shell,
             data_dir,
             windows,
-        } => Ok(Box::new(sftp_transport(*shell, data_dir, label, windows))),
+            records_home,
+        } => Ok(Box::new(sftp_transport(
+            *shell,
+            data_dir,
+            label,
+            windows,
+            records_home,
+        ))),
     }
 }
 
@@ -756,7 +763,14 @@ pub fn tag_record_writer_for_node(
             shell,
             data_dir,
             windows,
-        } => Ok(Box::new(sftp_transport(*shell, data_dir, label, windows))),
+            records_home,
+        } => Ok(Box::new(sftp_transport(
+            *shell,
+            data_dir,
+            label,
+            windows,
+            records_home,
+        ))),
     }
 }
 
@@ -775,7 +789,14 @@ pub fn git_host_for_node(
             shell,
             data_dir,
             windows,
-        } => Ok(Box::new(sftp_transport(*shell, data_dir, label, windows))),
+            records_home,
+        } => Ok(Box::new(sftp_transport(
+            *shell,
+            data_dir,
+            label,
+            windows,
+            records_home,
+        ))),
     }
 }
 
@@ -812,7 +833,14 @@ pub fn git_state_writer_for_node(
             shell,
             data_dir,
             windows,
-        } => Ok(Box::new(sftp_transport(*shell, data_dir, label, windows))),
+            records_home,
+        } => Ok(Box::new(sftp_transport(
+            *shell,
+            data_dir,
+            label,
+            windows,
+            records_home,
+        ))),
     }
 }
 
@@ -835,7 +863,14 @@ pub fn release_writer_for_node(
             shell,
             data_dir,
             windows,
-        } => Ok(Box::new(sftp_transport(*shell, data_dir, label, windows))),
+            records_home,
+        } => Ok(Box::new(sftp_transport(
+            *shell,
+            data_dir,
+            label,
+            windows,
+            records_home,
+        ))),
     }
 }
 
@@ -860,7 +895,14 @@ pub fn project_host_for_node(
             shell,
             data_dir,
             windows,
-        } => Ok(Box::new(sftp_transport(*shell, data_dir, label, windows))),
+            records_home,
+        } => Ok(Box::new(sftp_transport(
+            *shell,
+            data_dir,
+            label,
+            windows,
+            records_home,
+        ))),
     }
 }
 

@@ -34,10 +34,13 @@ inputs:
     description: Project repo root, relative to the project checkout.
     required: false
     default: .
+  project-ref:
+    description: "Commit of the project repo to deploy: exactly 40 lowercase hex characters, or empty. When set, the project checkout is exactly that commit and the job stops if the checkout lands anywhere else. Empty keeps the checkout of the ref the workflow ran on. A caller that deploys a release from a non-tag workflow (a workflow_run, a workflow_dispatch or a schedule) should pass the verified release commit."
+    required: false
+    default: ''
   targets-repository:
     description: Repository holding targets/<env>.yaml and the known_hosts files, as owner/name.
-    required: false
-    default: WhiskeyHouse/whk-onprem-infra-iac
+    required: true
   targets-ref:
     description: Branch, tag or commit of targets-repository to read. The check resolves it to a commit (the targets_sha output) and the apply reads exactly that commit.
     required: false
@@ -55,9 +58,13 @@ inputs:
     required: false
     default: 'false'
   ssh-key-env:
-    description: "Name of the environment variable that the target's nodes.*.ssh.key_env names, for example DEPLOY_SSH_KEY. It must not be PATH, HOME, BASH_ENV, ENV, IFS, SHELLOPTS, PS4 or CDPATH, and must not start with GITHUB_, RUNNER_, ACTIONS_, IGNITION_, IGN_, LD_ or DYLD_. Receives the check-ssh-key input."
+    description: "Name of the environment variable that the target's nodes.*.ssh.key_env names, for example DEPLOY_SSH_KEY. It must not be PATH, HOME, BASH_ENV, ENV, IFS, SHELLOPTS, PS4 or CDPATH, and must not start with GITHUB_, RUNNER_, ACTIONS_, IGNITION_, IGN_, LD_ or DYLD_. Receives the check-ssh-key input, unless targets/<env>.yaml declares a read login (nodes.*.ssh.read.key_env): then the key is exported under that name, which ign uses for this read-only run."
     required: false
     default: ''
+  allow-downgrade:
+    description: "Exactly true or false, default false. When true, ign is passed --allow-downgrade, so a release older than the one the gateway last received from ign may replace it (a rollback to an older release); without it that is refused as a downgrade. Anything else stops the job before ign runs. Give the check, the rehearsal and the apply of one deploy the same value."
+    required: false
+    default: 'false'
   check-ssh-key:
     description: Private key text for the check's ssh target (the .git probe and the release-record read). Never the apply key.
     required: false
@@ -80,6 +87,22 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Check the project ref
+      shell: bash
+      env:
+        IGN_PROJECT_REF: ${{ inputs.project-ref }}
+      run: |
+        # >>> body:project-ref
+        set -euo pipefail
+        fail() { echo "::error::$*"; exit 1; }
+        # The project commit a caller pins; the checkout reads the input as `ref:`, so a
+        # branch, a tag or a short hash is refused here, before anything is checked out.
+        if [ -n "$IGN_PROJECT_REF" ]; then
+          [[ "$IGN_PROJECT_REF" =~ ^[0-9a-f]{40}$ ]] \
+            || fail "project-ref must be empty or a 40 lowercase hex commit of the project repo; nothing was checked out"
+        fi
+        # <<< body:project-ref
+
     - name: Check targets inputs
       shell: bash
       env:
@@ -117,18 +140,40 @@ runs:
         # <<< body:targets-args
 
     - name: Checkout project
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       env:
         GIT_CONFIG_COUNT: '1'
         GIT_CONFIG_KEY_0: core.autocrlf
         GIT_CONFIG_VALUE_0: 'false'
       with:
+        ref: ${{ inputs.project-ref }}
         path: project
         fetch-depth: 0
         persist-credentials: false
 
+    - name: Verify project commit
+      if: inputs.project-ref != ''
+      shell: bash
+      env:
+        GIT_CONFIG_COUNT: '1'
+        GIT_CONFIG_KEY_0: core.autocrlf
+        GIT_CONFIG_VALUE_0: 'false'
+        IGN_PROJECT_REF: ${{ inputs.project-ref }}
+      run: |
+        # >>> body:verify-project-sha
+        set -euo pipefail
+        # The first step refused a project-ref that is not 40 lowercase hex.
+        want="$IGN_PROJECT_REF"
+        have="$(git -C project rev-parse HEAD)"
+        if [ "$have" != "$want" ]; then
+          echo "::error::the project checkout is at $have, not the project-ref commit ($want)"
+          exit 1
+        fi
+        echo "project: checked out $have"
+        # <<< body:verify-project-sha
+
     - name: Checkout targets
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       env:
         GIT_CONFIG_COUNT: '1'
         GIT_CONFIG_KEY_0: core.autocrlf
@@ -159,6 +204,78 @@ runs:
         echo "sha=$sha" >> "$GITHUB_OUTPUT"
         echo "targets commit: $sha"
         # <<< body:targets-sha
+
+    - name: Name the check key's variable
+      id: check_key
+      shell: bash
+      env:
+        IGN_ENV: ${{ inputs.env }}
+        IGN_SSH_KEY_ENV: ${{ inputs.ssh-key-env }}
+      run: |
+        # >>> body:check-key-env
+        # >>> shared:check-key-env
+        # The check key is exported under the key_env of the target's read login
+        # (nodes.*.ssh.read.key_env), which ign uses for this read-only run, when
+        # targets/<env>.yaml declares one; otherwise under ssh-key-env, the main
+        # login's key_env. The name is checked here and again, with the IGN_*
+        # refusal rules, where the key is exported.
+        set -euo pipefail
+        fail() { echo "::error::$*"; exit 1; }
+        [[ "$IGN_ENV" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || fail "env must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+        target_file="${IGN_TARGETS_DIR:-}/targets/$IGN_ENV.yaml"
+        names=""
+        if [ -n "${IGN_TARGETS_DIR:-}" ] && [ -f "$target_file" ] && [ ! -L "$target_file" ]; then
+          # Every key_env of a `read:` block, block style (the keys indented below
+          # `read:`) or flow style (`read: {user: r, key_env: X, home: ...}`).
+          names="$(awk '
+            function unq(v) {
+              sub(/[[:space:]]+#.*$/, "", v)
+              sub(/[[:space:]]+$/, "", v)
+              if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)
+              return v
+            }
+            /^[[:space:]]*(#|$)/ { next }
+            {
+              match($0, /^[[:space:]]*/)
+              ind = RLENGTH
+              if (inr && ind <= rind) inr = 0
+              if (inr && $0 ~ /^[[:space:]]*"?key_env"?[[:space:]]*:/) {
+                v = $0
+                sub(/^[^:]*:[[:space:]]*/, "", v)
+                print unq(v)
+              }
+              if ($0 ~ /^[[:space:]]*"?read"?[[:space:]]*:/) {
+                rest = $0
+                sub(/^[^:]*:[[:space:]]*/, "", rest)
+                rest = unq(rest)
+                if (rest == "") { inr = 1; rind = ind }
+                else if (rest ~ /^\{/ && match(rest, /key_env"?[[:space:]]*:[[:space:]]*[^,}[:space:]]+/)) {
+                  v = substr(rest, RSTART, RLENGTH)
+                  sub(/^[^:]*:[[:space:]]*/, "", v)
+                  print unq(v)
+                }
+              }
+            }
+          ' "$target_file" | sort -u)" || fail "could not read targets/$IGN_ENV.yaml"
+        fi
+        count=0
+        if [ -n "$names" ]; then count="$(printf '%s\n' "$names" | wc -l | tr -d '[:space:]')"; fi
+        if [ "$count" -gt 1 ]; then
+          fail "the read logins of targets/$IGN_ENV.yaml name more than one key_env; one check key serves them all, so give every read login the same key_env"
+        fi
+        if [ "$count" -eq 1 ]; then
+          name="$names"
+          echo "check key: the read login's key_env $name"
+        else
+          name="${IGN_SSH_KEY_ENV:-}"
+          if [ -n "$name" ]; then echo "check key: ssh-key-env $name"; fi
+        fi
+        if [ -n "$name" ] && ! [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+          fail "the check key's variable must be an environment variable name"
+        fi
+        echo "name=$name" >> "$GITHUB_OUTPUT"
+        # <<< shared:check-key-env
+        # <<< body:check-key-env
 
     - name: Install ign
       shell: bash
@@ -329,13 +446,14 @@ runs:
         IGN_ENV: ${{ inputs.env }}
         IGN_RELEASE: ${{ inputs.release }}
         IGN_REPO_DIR: ${{ inputs.repo-dir }}
-        IGN_SSH_KEY_ENV: ${{ inputs.ssh-key-env }}
+        IGN_SSH_KEY_ENV: ${{ steps.check_key.outputs.name }}
         IGN_MASTER_PROFILE: ${{ inputs.master-profile }}
         IGN_BACKUP_PROFILE: ''
         IGN_SSH_KEY: ${{ inputs.check-ssh-key }}
         IGN_MASTER_TOKEN: ${{ inputs.check-token }}
         IGN_BACKUP_TOKEN: ''
         IGNITION_GIT_TOKEN: ${{ inputs.git-token }}
+        IGN_ALLOW_DOWNGRADE: ${{ inputs.allow-downgrade }}
       run: |
         # >>> body:run-check
         # >>> shared:ign-env
@@ -408,6 +526,12 @@ runs:
         if ! [[ "$IGN_RELEASE" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$ ]]; then
           fail "release must be a tag such as v1.4.0"
         fi
+        downgrade_args=()
+        case "${IGN_ALLOW_DOWNGRADE:-}" in
+          true) downgrade_args=(--allow-downgrade) ;;
+          false) ;;
+          *) fail "allow-downgrade must be exactly true or false" ;;
+        esac
         case "$IGN_REPO_DIR" in
           /*|?:*|*\\*) fail "repo-dir must be a relative path inside the project checkout" ;;
         esac
@@ -428,7 +552,7 @@ runs:
         targets_args=(--targets "$IGN_TARGETS_DIR")
         set +e
         "$IGN_BIN" deploy projects --env "$IGN_ENV" --release "$IGN_RELEASE" \
-          --repo "$repo" "${targets_args[@]}" --check --json \
+          --repo "$repo" "${targets_args[@]}" ${downgrade_args[@]+"${downgrade_args[@]}"} --check --json \
           > "$out/projects.stdout.json" 2> "$out/projects.stderr.json"
         rc=$?
         set -e
@@ -439,7 +563,7 @@ runs:
     - name: Report check
       id: report
       if: always()
-      uses: actions/github-script@v9
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
       env:
         IGN_ENV: ${{ inputs.env }}
         IGN_RELEASE: ${{ inputs.release }}
@@ -458,6 +582,15 @@ runs:
           const str = (v) => (v === undefined || v === null ? '' : String(v));
           const code = (v) => '`' + str(v).replace(/`/g, "'") + '`';
           const fence = (text) => ['```text', str(text).replace(/```/g, "'''"), '```'].join('\n');
+          // >>> shared:summary-cells
+          // A value in a table cell: a code span whose | is escaped, so the value cannot
+          // add a cell (GitHub renders \| in a code span inside a table as |). Outside a
+          // table code() keeps | as it is, where an escape would be printed.
+          const cell = (v) => code(v).replace(/\|/g, '\\|');
+          // One line of gateway text for a list item: control and line-break characters
+          // become a space, so the text cannot start a markdown block of its own.
+          const flatLine = (v) => str(v).replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g, ' ').replace(/ {2,}/g, ' ').trim();
+          // <<< shared:summary-cells
           const parseEnvelope = (text) => {
             const t = str(text).trim();
             if (!t) return null;
@@ -528,7 +661,7 @@ runs:
             ];
             lines.push('| fact | value |', '| --- | --- |');
             for (const [k, v] of facts) {
-              lines.push('| ' + k + ' | ' + (str(v) === '' ? '' : code(v)) + ' |');
+              lines.push('| ' + k + ' | ' + (str(v) === '' ? '' : cell(v)) + ' |');
             }
             lines.push('');
             const removed = list(d.removed);
@@ -539,7 +672,7 @@ runs:
             const warnings = list(d.warnings);
             if (warnings.length > 0) {
               lines.push('Warnings:', '');
-              for (const w of warnings) lines.push('- ' + str(w).replace(/\r?\n/g, ' '));
+              for (const w of warnings) lines.push('- ' + code(flatLine(w)));
               lines.push('');
             }
             if (tags !== null) {

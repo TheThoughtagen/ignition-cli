@@ -135,6 +135,9 @@ pub enum RouteStatus {
     SecretMismatch,
     /// Deployed but the handshake version differs from the bundle's.
     VersionMismatch,
+    /// tagDelete only: the profile stores the route secret, but the caller
+    /// env pair is missing or the transport is unsafe, so nothing was sent.
+    NotConfigured,
 }
 
 /// `ign webdev status` result — ALL keys always.
@@ -446,14 +449,24 @@ fn refuse_dropped_providers(
     })
 }
 
+/// What the status sweep knows of the tagDelete route: `None` when the
+/// profile stores no tagDelete secret (no row), else the route client that
+/// sends the caller env pair and the route secret, or what it lacks.
+pub type TagDeleteProbe<'a> =
+    Option<Result<&'a dyn crate::deploy::tag_delete::TagDeleteRoute, Vec<String>>>;
+
 /// `ign webdev status` — the version-handshake sweep. The 4 always-on
 /// routes always ride; scriptExec's version action is probed ONLY
 /// when a secret is configured (its header rides along — research OQ4:
-/// AuthGated → auth_gated, secret denials → secret_mismatch).
+/// AuthGated → auth_gated, secret denials → secret_mismatch). tagDelete
+/// is probed ONLY when the profile stores its secret, through the route's
+/// own handshake (it never takes the API token); like scriptExec it never
+/// gates `ok`.
 pub async fn webdev_status(
     api: &dyn GatewayApi,
     project: &str,
     secret: Option<&str>,
+    tag_delete: TagDeleteProbe<'_>,
 ) -> Result<WebdevStatusResult, CoreError> {
     let mut routes = Vec::new();
     let mut ok = true;
@@ -469,6 +482,9 @@ pub async fn webdev_status(
             .await?;
         // scriptExec never gates `ok` — it ships on explicit request.
         routes.push(classify_probe(SCRIPT_EXEC_ROUTE, probe));
+    }
+    if let Some(route) = tag_delete {
+        routes.push(tag_delete_row(route).await?);
     }
     Ok(WebdevStatusResult {
         project: project.to_string(),
@@ -529,6 +545,45 @@ pub async fn webdev_precondition(api: &dyn GatewayApi, project: &str) -> Result<
 
 /// Map one probe onto a status row (the matrix the sweep reports and
 /// the precondition refuses on).
+/// The tagDelete row of the status sweep, from the route's handshake. A
+/// state the matrix names is data; any other failure ends the sweep.
+async fn tag_delete_row(
+    route: Result<&dyn crate::deploy::tag_delete::TagDeleteRoute, Vec<String>>,
+) -> Result<RouteStatusRow, CoreError> {
+    let name = TAG_DELETE_ROUTE;
+    let route = match route {
+        Ok(route) => route,
+        Err(_) => return Ok(absent_row(name, RouteStatus::NotConfigured)),
+    };
+    let expected = bundle::ROUTE_BUNDLE_VERSION;
+    Ok(match route.handshake().await {
+        Ok(handshake) => RouteStatusRow {
+            route: name.to_string(),
+            status: RouteStatus::Present,
+            deployed_version: Some(handshake.route_version),
+            expected_version: Some(expected.to_string()),
+        },
+        Err(CoreError::RouteVersionMismatch { deployed, .. }) => RouteStatusRow {
+            route: name.to_string(),
+            status: RouteStatus::VersionMismatch,
+            deployed_version: Some(deployed),
+            expected_version: Some(expected.to_string()),
+        },
+        Err(CoreError::RoutesNotDeployed { .. }) => absent_row(name, RouteStatus::Absent),
+        Err(CoreError::Auth { .. }) => absent_row(name, RouteStatus::AuthGated),
+        Err(CoreError::WebdevUnlicensed { .. }) => absent_row(name, RouteStatus::Unlicensed),
+        Err(CoreError::WebdevRouteError { code, .. })
+            if code == "secret_required" || code == "secret_mismatch" =>
+        {
+            absent_row(name, RouteStatus::SecretMismatch)
+        }
+        Err(CoreError::TagDeleteNotConfigured { .. }) => {
+            absent_row(name, RouteStatus::NotConfigured)
+        }
+        Err(err) => return Err(err),
+    })
+}
+
 fn classify_probe(route: &str, probe: RouteProbe) -> RouteStatusRow {
     let expected = bundle::ROUTE_BUNDLE_VERSION;
     match probe {
@@ -1172,7 +1227,7 @@ mod tests {
             transport: None,
             import: Box::new(|_, _| unreachable!("status never imports")),
         };
-        let result = webdev_status(&healthy, "ign-cli", None)
+        let result = webdev_status(&healthy, "ign-cli", None, None)
             .await
             .expect("status sweep");
         assert_eq!(result.routes.len(), 4);
@@ -1204,7 +1259,7 @@ mod tests {
             },
             import: Box::new(|_, _| unreachable!()),
         };
-        let result = webdev_status(&degraded, "ign-cli", Some("stored-secret"))
+        let result = webdev_status(&degraded, "ign-cli", Some("stored-secret"), None)
             .await
             .expect("degraded sweep still completes");
         let by_route = |name: &str| {
@@ -1236,11 +1291,144 @@ mod tests {
             },
             import: Box::new(|_, _| unreachable!()),
         };
-        let result = webdev_status(&gated_exec, "ign-cli", Some("s"))
+        let result = webdev_status(&gated_exec, "ign-cli", Some("s"), None)
             .await
             .expect("sweep");
         assert!(result.ok, "scriptExec never gates ok");
         assert_eq!(result.routes.len(), 5);
+    }
+
+    /// A tagDelete handshake answer, fixed per test case.
+    type Answer = fn() -> Result<crate::deploy::tag_delete::RouteHandshake, CoreError>;
+
+    /// A tagDelete route that answers its handshake with a fixed result.
+    struct HandshakeOnly(Answer);
+
+    #[async_trait::async_trait]
+    impl crate::deploy::tag_delete::TagDeleteRoute for HandshakeOnly {
+        async fn handshake(&self) -> Result<crate::deploy::tag_delete::RouteHandshake, CoreError> {
+            (self.0)()
+        }
+        async fn delete(
+            &self,
+            _provider: &str,
+            _paths: &[String],
+        ) -> Result<crate::deploy::tag_delete::DeleteAnswer, CoreError> {
+            unreachable!("status never deletes")
+        }
+    }
+
+    fn handshake_of(version: &str) -> crate::deploy::tag_delete::RouteHandshake {
+        crate::deploy::tag_delete::RouteHandshake {
+            route_version: version.to_string(),
+            min_cli: "0.0.0".to_string(),
+            providers: vec!["plant".to_string()],
+            max_paths: 500,
+            max_path_chars: 1024,
+        }
+    }
+
+    /// The status sweep reports tagDelete when the profile stores its
+    /// secret: through the route's own handshake (Basic of the env pair
+    /// and the route secret), as `not_configured` when the client cannot
+    /// be built, and not at all when no secret is stored. It never gates
+    /// `ok`.
+    #[tokio::test]
+    async fn status_reports_the_tag_delete_route() {
+        let healthy = WebdevRig {
+            probe: |_| present(BUNDLE_VERSION),
+            transport: None,
+            import: Box::new(|_, _| unreachable!("status never imports")),
+        };
+        let row = |result: &super::WebdevStatusResult| {
+            result
+                .routes
+                .iter()
+                .find(|row| row.route == "tagDelete")
+                .cloned()
+        };
+        let none = webdev_status(&healthy, "ign-cli", None, None)
+            .await
+            .expect("sweep");
+        assert_eq!(row(&none), None, "no secret stored: no row");
+
+        let present_route = HandshakeOnly(|| Ok(handshake_of(BUNDLE_VERSION)));
+        let result = webdev_status(&healthy, "ign-cli", None, Some(Ok(&present_route)))
+            .await
+            .expect("sweep");
+        let got = row(&result).expect("a tagDelete row");
+        assert_eq!(got.status, RouteStatus::Present);
+        assert_eq!(got.deployed_version.as_deref(), Some(BUNDLE_VERSION));
+        assert!(result.ok);
+
+        let cases: [(Answer, RouteStatus); 5] = [
+            (
+                || {
+                    Err(CoreError::RoutesNotDeployed {
+                        project: "ign-cli".into(),
+                        route: "tagDelete".into(),
+                        endpoint: None,
+                    })
+                },
+                RouteStatus::Absent,
+            ),
+            (
+                || {
+                    Err(CoreError::Auth {
+                        status: 401,
+                        endpoint: None,
+                    })
+                },
+                RouteStatus::AuthGated,
+            ),
+            (
+                || Err(CoreError::WebdevUnlicensed { endpoint: None }),
+                RouteStatus::Unlicensed,
+            ),
+            (
+                || {
+                    Err(CoreError::WebdevRouteError {
+                        code: "secret_mismatch".into(),
+                        message: "m".into(),
+                        endpoint: None,
+                    })
+                },
+                RouteStatus::SecretMismatch,
+            ),
+            (
+                || {
+                    Err(CoreError::RouteVersionMismatch {
+                        route: "tagDelete".into(),
+                        deployed: "9.9.9".into(),
+                        expected: BUNDLE_VERSION.into(),
+                        endpoint: None,
+                    })
+                },
+                RouteStatus::VersionMismatch,
+            ),
+        ];
+        for (answer, want) in cases {
+            let route = HandshakeOnly(answer);
+            let result = webdev_status(&healthy, "ign-cli", None, Some(Ok(&route)))
+                .await
+                .expect("a degraded route is data");
+            assert_eq!(row(&result).expect("row").status, want);
+            assert!(result.ok, "tagDelete never gates ok");
+        }
+
+        let missing = webdev_status(
+            &healthy,
+            "ign-cli",
+            None,
+            Some(Err(vec!["IGNITION_TAG_DELETE_USER_RIG".to_string()])),
+        )
+        .await
+        .expect("sweep");
+        assert_eq!(
+            row(&missing).expect("row").status,
+            RouteStatus::NotConfigured
+        );
+        assert!(missing.ok);
     }
 
     /// THE precondition refusal matrix (must-have truth #3): before

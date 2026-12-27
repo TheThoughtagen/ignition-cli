@@ -2957,7 +2957,9 @@ fn route_client(url: &str, password: &str, tag_secret: String) -> TagDeleteClien
         url: url::Url::parse(url).expect("url"),
         ssl_verify: true,
     };
-    config.client("rig").expect("the route client builds")
+    config
+        .client("rig", ignition_core::client::webdev::DEFAULT_PROJECT)
+        .expect("the route client builds")
 }
 
 /// The delete gates' release: a UDT type, two instances, a folder removed

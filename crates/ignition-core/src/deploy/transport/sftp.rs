@@ -831,6 +831,10 @@ pub struct SftpTransport {
     /// The account's home directory as the server spells it, read once with
     /// `pwd`.
     home: std::sync::OnceLock<String>,
+    /// Where ign's ledger and records are, when that is not the account's own
+    /// home: a read login's transport (`ssh.read`, I3) reads the deploy
+    /// account's records there and keeps its scratch files in its own home.
+    records_home: Option<String>,
     /// The apply half (23-06): the target gateway and mode.
     apply: Option<apply_ops::ApplySetup>,
     /// The work lists `prepare` staged, by the SHA-256 of their bytes, so
@@ -872,6 +876,7 @@ impl SftpTransport {
             mirror: None,
             windows: false,
             home: std::sync::OnceLock::new(),
+            records_home: None,
             apply: None,
             lists: Mutex::new(BTreeMap::new()),
             ctl_seq: AtomicUsize::new(0),
@@ -897,6 +902,23 @@ impl SftpTransport {
         transport.windows = true;
         transport.bundle_reads = true;
         transport
+    }
+
+    /// Read the ledger and records below `home` (an sftp-spelled absolute
+    /// path, already validated) instead of the account's own home; `None`
+    /// keeps the account's own home.
+    pub fn with_records_home(mut self, home: Option<String>) -> Self {
+        self.records_home = home;
+        self
+    }
+
+    /// The directory ign's ledger and records are below: the records home of
+    /// a read login, else the account's own home.
+    pub(crate) async fn records_root(&self) -> Result<String, CoreError> {
+        match &self.records_home {
+            Some(home) => Ok(home.clone()),
+            None => self.account_home().await,
+        }
     }
 
     /// Test only: split a read into parts of about `bytes` listed bytes.
@@ -3026,7 +3048,7 @@ impl SftpTransport {
         // `pwd` and list.
         let home = match base {
             Some(base) => base.to_string(),
-            None => self.account_home().await?,
+            None => self.records_root().await?,
         };
         // Only the fixed names of the path are looked up in the home, so
         // names in it that cannot ride a batch line (a Windows profile holds
@@ -6621,6 +6643,41 @@ drwxr-xr-x    ? 501      0             480 Oct 19 04:26 /d/cr/..\n\
         assert_eq!(
             t.read_ledger("gw", "production").await.expect("ledger"),
             Some(b"{\"schema_version\":1}".to_vec())
+        );
+    }
+
+    /// I3: a read login's transport reads the ledger and the records below the
+    /// deploy account's home (`records_home`), not below its own `pwd`, and
+    /// still asks the server for its own home for scratch files.
+    #[tokio::test]
+    async fn records_home_is_where_a_read_login_reads_records() {
+        let fake = FakeSftp::new();
+        fake.knobs().home = Some("/home/reader".to_string());
+        // both homes are known from configuration (the target, `pwd`), as
+        // the data directory and [`HOME`] are
+        fake.listed
+            .lock()
+            .expect("listed")
+            .extend(["/home/deploy".to_string(), "/home/reader".to_string()]);
+        fake.file(
+            "/home/deploy/ign-deploy/gw/production/ledger.json",
+            "{\"schema_version\":1}",
+        );
+        fake.file(
+            "/home/reader/ign-deploy/gw/production/ledger.json",
+            "{\"schema_version\":2}",
+        );
+        let t = transport(&fake).with_records_home(Some("/home/deploy".to_string()));
+        assert_eq!(
+            t.read_ledger("gw", "production").await.expect("ledger"),
+            Some(b"{\"schema_version\":1}".to_vec())
+        );
+        assert_eq!(t.account_home().await.expect("home"), "/home/reader");
+        // without it the account's own home holds the records, as before
+        let own = transport(&fake).with_records_home(None);
+        assert_eq!(
+            own.read_ledger("gw", "production").await.expect("ledger"),
+            Some(b"{\"schema_version\":2}".to_vec())
         );
     }
 

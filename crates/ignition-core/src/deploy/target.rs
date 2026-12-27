@@ -142,6 +142,74 @@ pub struct Ssh {
     /// 1..=3600, default [`DEFAULT_OP_TIMEOUT_S`] (D-04).
     #[serde(default)]
     pub op_timeout_s: Option<u32>,
+    /// An optional second login for the read-only paths (`deploy projects
+    /// --check`, the `--env` reads of `--rehearse`, `--check --rollback-run`):
+    /// an account that can read the gateway's files but not write them. The
+    /// writing paths always log in as `user`. Absent, every path logs in as
+    /// `user`.
+    #[serde(default)]
+    pub read: Option<ReadLogin>,
+    /// The deploy account's home as sftp spells it, where a read login finds
+    /// ign's ledger and records. Never read from the target file (a key of
+    /// that name is refused): [`Ssh::for_reading`] sets it from
+    /// [`ReadLogin::home`].
+    #[serde(skip)]
+    pub records_home: Option<String>,
+}
+
+/// The read-only login of an SSH node (`nodes.*.ssh.read`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadLogin {
+    /// Login user of the read account.
+    pub user: String,
+    /// Path to the read account's private key file. Mutually exclusive with
+    /// `key_env`.
+    #[serde(default)]
+    pub key_file: Option<String>,
+    /// Name of an environment variable holding the read account's key. A
+    /// NAME, never a key. Mutually exclusive with `key_file`; neither means
+    /// agent auth.
+    #[serde(default)]
+    pub key_env: Option<String>,
+    /// The deploy account's home directory on the host (the directory `user`'s
+    /// sftp session starts in, for example `C:\Users\deploy` or
+    /// `/home/deploy`). ign keeps its ledger and release, tag and run records
+    /// below it, and a read login reads them there; its own scratch files stay
+    /// in the read account's home. Required: the read account has another
+    /// home, where no record is.
+    pub home: String,
+}
+
+impl Ssh {
+    /// This block with the read login in place of the main one, for a
+    /// read-only path: `user` and the key become the read login's, and
+    /// [`records_home`](Self::records_home) its `home`. A block without a
+    /// read login is returned unchanged.
+    pub fn for_reading(&self) -> Ssh {
+        let Some(read) = &self.read else {
+            return self.clone();
+        };
+        Ssh {
+            user: read.user.clone(),
+            key_file: read.key_file.clone(),
+            key_env: read.key_env.clone(),
+            read: None,
+            records_home: Some(read.home.clone()),
+            ..self.clone()
+        }
+    }
+}
+
+impl NodeTarget {
+    /// This node with its ssh block's read login in place (see
+    /// [`Ssh::for_reading`]).
+    pub fn for_reading(&self) -> NodeTarget {
+        NodeTarget {
+            ssh: self.ssh.as_ref().map(Ssh::for_reading),
+            ..self.clone()
+        }
+    }
 }
 
 /// Default `ssh.connect_timeout_s`. Kept at 10 by OQ5-4: the largest of 60
@@ -196,6 +264,18 @@ impl Redundancy {
 }
 
 impl Target {
+    /// This target with every node's read login in place, for a read-only
+    /// path (see [`Ssh::for_reading`]). Writing paths use the target as parsed.
+    pub fn for_reading(&self) -> Target {
+        Target {
+            nodes: Nodes {
+                master: self.nodes.master.for_reading(),
+                backup: self.nodes.backup.as_ref().map(NodeTarget::for_reading),
+            },
+            ..self.clone()
+        }
+    }
+
     /// Parse and validate `bytes` (labelled `file` in errors).
     pub fn parse(file: &str, bytes: &[u8]) -> Result<Target, CoreError> {
         let target: Target = strict_parse(file, bytes)?;
@@ -304,22 +384,12 @@ impl Target {
             // split or smuggle arguments, and `@` in user or host moves the
             // user@host boundary (T-22-17).
             for (field, value) in [("host", &ssh.host), ("user", &ssh.user)] {
-                if value.is_empty() {
-                    continue;
+                for why in argv_name_problems(value) {
+                    push(format!("{label}.ssh.{field}: {why}"));
                 }
-                if value.starts_with('-') {
-                    push(format!(
-                        "{label}.ssh.{field}: must not start with `-` (it would be read as an ssh option)"
-                    ));
-                }
-                if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                    push(format!(
-                        "{label}.ssh.{field}: must not contain whitespace or control characters"
-                    ));
-                }
-                if value.contains('@') {
-                    push(format!("{label}.ssh.{field}: must not contain `@`"));
-                }
+            }
+            if let Some(read) = &ssh.read {
+                read_login_problems(label, ssh.os, read, &mut push);
             }
             if let Some(problem) = known_hosts_problem(&ssh.known_hosts) {
                 push(format!("{label}.ssh.known_hosts: {problem}"));
@@ -407,6 +477,45 @@ impl Target {
         } else {
             Err(CoreError::deploy_findings(findings))
         }
+    }
+}
+
+/// Why a user name cannot ride ssh argv, or `None`: a leading `-` would be
+/// read as an option (`-oProxyCommand=...`), whitespace and control characters
+/// split or smuggle arguments, and `@` moves the user@host boundary (T-22-17).
+fn argv_name_problems(value: &str) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if value.starts_with('-') {
+        out.push("must not start with `-` (it would be read as an ssh option)");
+    }
+    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        out.push("must not contain whitespace or control characters");
+    }
+    if value.contains('@') {
+        out.push("must not contain `@`");
+    }
+    out
+}
+
+/// The findings of one node's `ssh.read` block, pushed as `<label>.ssh.read...`.
+fn read_login_problems(label: &str, os: TargetOs, read: &ReadLogin, push: &mut impl FnMut(String)) {
+    if read.user.is_empty() {
+        push(format!("{label}.ssh.read.user: must not be empty"));
+    }
+    for why in argv_name_problems(&read.user) {
+        push(format!("{label}.ssh.read.user: {why}"));
+    }
+    if read.key_file.is_some() && read.key_env.is_some() {
+        push(format!(
+            "{label}.ssh.read: set key_file or key_env, not both (neither means agent auth)"
+        ));
+    }
+    let home = match os {
+        TargetOs::Windows => super::transport::sftp::windows_sftp_root(&read.home),
+        TargetOs::Linux => super::transport::sftp::posix_root(&read.home),
+    };
+    if let Err(why) = home {
+        push(format!("{label}.ssh.read.home: {why}"));
     }
 }
 
@@ -841,6 +950,163 @@ mod tests {
                 "{field}={value}: {all:?}"
             );
         }
+    }
+
+    /// I3: `nodes.*.ssh.read` is an optional second login. It parses on
+    /// either node with a key file, a key variable or neither, and the parsed
+    /// target keeps the main login; [`Target::for_reading`] swaps it in.
+    #[test]
+    fn ssh_read_login_parses_and_is_swapped_in_for_reading() {
+        let yaml = "schema_version: 1\ngateway: g\nmode: m\nnodes:\n  master:\n    profile: a\n    ssh:\n      host: h1\n      user: deploy\n      key_env: DEPLOY_KEY\n      os: windows\n      data_dir: 'C:\\Ignition\\data'\n      known_hosts: kh\n      read:\n        user: reader\n        key_env: READ_KEY\n        home: 'C:\\Users\\deploy'\n  backup:\n    profile: b\n    ssh:\n      host: h2\n      user: deploy\n      key_file: /keys/deploy\n      os: linux\n      data_dir: /opt/ignition/data\n      known_hosts: kh\n      read:\n        user: reader\n        key_file: /keys/reader\n        home: /home/deploy\n";
+        let t = Target::parse("targets/x.yaml", yaml.as_bytes()).expect("parses");
+        let master = t.nodes.master.ssh.as_ref().expect("ssh");
+        assert_eq!(
+            (master.user.as_str(), master.key_env.as_deref()),
+            ("deploy", Some("DEPLOY_KEY"))
+        );
+        assert_eq!(master.records_home, None);
+        let read = master.read.as_ref().expect("read login");
+        assert_eq!(
+            (
+                read.user.as_str(),
+                read.key_env.as_deref(),
+                read.key_file.as_deref()
+            ),
+            ("reader", Some("READ_KEY"), None)
+        );
+
+        let r = t.for_reading();
+        let rm = r.nodes.master.ssh.as_ref().expect("ssh");
+        assert_eq!(
+            (
+                rm.user.as_str(),
+                rm.key_env.as_deref(),
+                rm.key_file.as_deref()
+            ),
+            ("reader", Some("READ_KEY"), None)
+        );
+        assert_eq!(rm.records_home.as_deref(), Some("C:\\Users\\deploy"));
+        assert_eq!(rm.read, None);
+        // the rest of the block is the node's own
+        assert_eq!((rm.host.as_str(), rm.os), ("h1", TargetOs::Windows));
+        let rb = r
+            .nodes
+            .backup
+            .as_ref()
+            .and_then(|b| b.ssh.as_ref())
+            .expect("backup ssh");
+        assert_eq!(
+            (
+                rb.user.as_str(),
+                rb.key_env.as_deref(),
+                rb.key_file.as_deref()
+            ),
+            ("reader", None, Some("/keys/reader"))
+        );
+        assert_eq!(rb.records_home.as_deref(), Some("/home/deploy"));
+
+        // agent auth: neither key
+        let agent = ssh_yaml(
+            "      known_hosts: kh\n      read:\n        user: reader\n        home: /home/deploy\n",
+        );
+        let t = Target::parse("targets/x.yaml", agent.as_bytes()).expect("agent read login");
+        let ssh = t.for_reading().nodes.master.ssh.expect("ssh");
+        assert_eq!((ssh.key_env, ssh.key_file), (None, None));
+    }
+
+    /// Without a read login a read-only path logs in as the main user: the
+    /// target is unchanged by [`Target::for_reading`].
+    #[test]
+    fn ssh_without_read_login_is_unchanged_for_reading() {
+        let t = Target::parse(
+            "targets/x.yaml",
+            ssh_yaml("      known_hosts: kh\n      key_env: DEPLOY_KEY\n").as_bytes(),
+        )
+        .expect("parses");
+        assert_eq!(t.for_reading(), t);
+        let local = Target::parse(
+            "targets/x.yaml",
+            b"schema_version: 1\ngateway: g\nmode: m\nnodes:\n  master:\n    profile: p\n    local:\n      data_dir: /d\n",
+        )
+        .expect("parses");
+        assert_eq!(local.for_reading(), local);
+    }
+
+    /// The read login is parsed as strictly as the main one: unknown keys, both
+    /// keys, a user that could ride ssh argv as an option, and a home that is
+    /// not an absolute path of the node's OS are refused, each naming the
+    /// field. `records_home` is never read from the file.
+    #[test]
+    fn ssh_read_login_bad_shapes_are_refused() {
+        let read = |body: &str| ssh_yaml(&format!("      known_hosts: kh\n      read:\n{body}"));
+        for (yaml, needle) in [
+            (
+                read(
+                    "        user: r\n        home: /home/d\n        key_file: /k\n        key_env: K\n",
+                ),
+                "nodes.master.ssh.read: set key_file or key_env, not both",
+            ),
+            (
+                read("        user: ''\n        home: /home/d\n"),
+                "nodes.master.ssh.read.user: must not be empty",
+            ),
+            (
+                read("        user: -oProxyCommand=x\n        home: /home/d\n"),
+                "nodes.master.ssh.read.user: must not start with `-`",
+            ),
+            (
+                read("        user: a@b\n        home: /home/d\n"),
+                "nodes.master.ssh.read.user: must not contain `@`",
+            ),
+            (
+                read("        user: 'a b'\n        home: /home/d\n"),
+                "nodes.master.ssh.read.user: must not contain whitespace",
+            ),
+            (
+                read("        user: r\n        home: home/d\n"),
+                "nodes.master.ssh.read.home:",
+            ),
+            (
+                read("        user: r\n        home: 'C:\\Users\\d'\n"),
+                "nodes.master.ssh.read.home:",
+            ),
+            (
+                read("        user: r\n        home: /home/../etc\n"),
+                "nodes.master.ssh.read.home:",
+            ),
+        ] {
+            let all = messages(&yaml);
+            assert!(
+                all.iter().any(|m| m.starts_with(needle)),
+                "{needle}: {all:?}"
+            );
+        }
+        // strict serde: an unknown key, a missing home and a file-set
+        // records_home are positioned parse errors
+        for (yaml, needle) in [
+            (
+                read("        user: r\n        home: /home/d\n        password: x\n"),
+                "password",
+            ),
+            (read("        user: r\n"), "home"),
+            (
+                ssh_yaml("      known_hosts: kh\n      records_home: /home/d\n"),
+                "records_home",
+            ),
+        ] {
+            let f = findings(Target::parse("targets/x.yaml", yaml.as_bytes()).expect_err(needle))
+                .remove(0);
+            // a missing key has no position of its own; an unknown one does
+            assert_eq!(f.line.is_some(), needle != "home", "{needle}: {f:?}");
+            assert!(f.message.contains(needle), "{needle}: {}", f.message);
+        }
+        // a Windows node takes a drive path
+        let win = "schema_version: 1\ngateway: g\nmode: m\nnodes:\n  master:\n    profile: p\n    ssh:\n      host: h\n      user: u\n      os: windows\n      data_dir: 'C:\\d'\n      known_hosts: kh\n      read:\n        user: r\n        home: /home/d\n";
+        assert!(
+            messages(win)
+                .iter()
+                .any(|m| m.starts_with("nodes.master.ssh.read.home:"))
+        );
     }
 
     /// The bad `exclude_tag_providers` entries of P1 and P2, each with the

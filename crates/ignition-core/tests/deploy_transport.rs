@@ -35,6 +35,8 @@ fn ssh_block() -> Ssh {
         known_hosts: "ssh/prod.known_hosts".to_string(),
         connect_timeout_s: None,
         op_timeout_s: None,
+        read: None,
+        records_home: None,
     }
 }
 

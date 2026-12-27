@@ -2261,14 +2261,18 @@ impl GitHostRead for SftpTransport {
         run_id: &str,
     ) -> Result<GitManifest, CoreError> {
         self.git_names_check("save_manifest", gateway, project, run_id)?;
+        // The save is a record, below the records root (a read login reads
+        // the deploy account's, I3); the reviewed block is staged in the
+        // account's own home.
         if self.windows {
             let home = self.win_home().await?;
+            let records = windows_native_path(&self.records_root().await?);
             let repo = git_save_rel(gateway, project, run_id).replace('/', "\\");
             return self
-                .win_manifest("save_manifest", &format!("{home}\\{repo}"), &home)
+                .win_manifest("save_manifest", &format!("{records}\\{repo}"), &home)
                 .await;
         }
-        let home = self.account_home().await?;
+        let home = self.records_root().await?;
         let rel = git_save_rel(gateway, project, run_id);
         let answer = self
             .git_run(
@@ -2333,8 +2337,10 @@ impl GitHostRead for SftpTransport {
         self.git_names_check("free_bytes", gateway, project, "free")?;
         let repo = git_save_rel(gateway, project, "free");
         let dir = repo.strip_suffix("/free/repo").unwrap_or(&repo).to_string();
+        // Free space where the save would land: below the records root.
         if self.windows {
-            let script = WinScript::git_free(&self.win_home().await?, &dir);
+            let records = windows_native_path(&self.records_root().await?);
+            let script = WinScript::git_free(&records, &dir);
             let answer = self
                 .git_win("free_bytes", script, self.shell.op_timeout())
                 .await?;
@@ -2343,7 +2349,7 @@ impl GitHostRead for SftpTransport {
                 .and_then(serde_json::Value::as_u64)
                 .ok_or_else(|| self.git_unusable("free_bytes", "the free byte count"));
         }
-        let home = self.account_home().await?;
+        let home = self.records_root().await?;
         let answer = self
             .git_run(
                 "free_bytes",

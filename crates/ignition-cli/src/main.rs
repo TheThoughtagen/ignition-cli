@@ -1770,13 +1770,55 @@ async fn dispatch(cli: Cli, mode: RenderMode) -> (Option<String>, Result<ActionO
                             .await
                             .map(ActionOutput::WebdevDeploy)
                         }
-                        WebdevCommand::Status { project } => actions::webdev::webdev_status(
-                            &*session,
-                            &project,
-                            stored_secret.as_deref(),
-                        )
-                        .await
-                        .map(ActionOutput::WebdevStatus),
+                        WebdevCommand::Status { project } => {
+                            // tagDelete rides the sweep only when the profile
+                            // stores its route secret; its client sends the
+                            // caller env pair, never the API token.
+                            // The route is reached at the URL this session
+                            // uses (the IGNITION_URL overlay included), the
+                            // same transport `webdev deploy` installs over.
+                            let tag_delete = config
+                                .profiles
+                                .get(&name)
+                                .filter(|profile| profile.webdev_tag_delete_secret.is_some())
+                                .cloned()
+                                .map(|mut profile| {
+                                    if let Some((url, ssl_verify)) = session.gateway_transport() {
+                                        profile.url = url;
+                                        profile.ssl_verify = ssl_verify;
+                                    }
+                                    let cfg = ignition_core::deploy::tag_delete::tag_delete_config(
+                                        &name, &profile,
+                                    );
+                                    match cfg.client(&name, &project) {
+                                        Ok(client) => Ok(Ok(client)),
+                                        Err(CoreError::TagDeleteNotConfigured {
+                                            missing, ..
+                                        }) => Ok(Err(missing)),
+                                        Err(err) => Err(err),
+                                    }
+                                })
+                                .transpose();
+                            match tag_delete {
+                                Ok(tag_delete) => {
+                                    let probe = tag_delete.as_ref().map(|route| {
+                                        route.as_ref().map(|client| {
+                                            client as &dyn ignition_core::deploy::tag_delete::TagDeleteRoute
+                                        })
+                                        .map_err(Clone::clone)
+                                    });
+                                    actions::webdev::webdev_status(
+                                        &*session,
+                                        &project,
+                                        stored_secret.as_deref(),
+                                        probe,
+                                    )
+                                    .await
+                                    .map(ActionOutput::WebdevStatus)
+                                }
+                                Err(err) => Err(err),
+                            }
+                        }
                     };
                     (Some(name), result)
                 }
@@ -3867,10 +3909,19 @@ async fn dispatch(cli: Cli, mode: RenderMode) -> (Option<String>, Result<ActionO
                     Some(_) => actions::deploy_projects::load_project_for_rollback(&input),
                     None => actions::deploy_projects::load_project(&input),
                 };
-                let loaded = match loaded {
+                let mut loaded = match loaded {
                     Ok(loaded) => loaded,
                     Err(err) => return (None, Err(err)),
                 };
+                // I3: a read-only path (`--check`, which `--check
+                // --rollback-run` is too, and `--rehearse`, which only reads
+                // `--env`) logs in to every ssh node with its `ssh.read` login
+                // when the target declares one. Every host and transport below
+                // is built from this target; a writing path keeps the main
+                // login.
+                if check || rehearse.is_some() {
+                    loaded.target = loaded.target.for_reading();
+                }
                 // Decision C for owned tags (26-05, TAGDEP-10): only the
                 // project file says whether the project owns providers, so
                 // this is checked after the offline load and still before
@@ -3939,7 +3990,11 @@ async fn dispatch(cli: Cli, mode: RenderMode) -> (Option<String>, Result<ActionO
                 // connects only when the run calls it; a profile without
                 // them is `NotConfigured`, naming what it lacks.
                 let tag_delete_client = if owns_tags {
-                    match tag_delete_client_of(&config, &profile) {
+                    match tag_delete_client_of(
+                        &config,
+                        &profile,
+                        ignition_core::client::webdev::DEFAULT_PROJECT,
+                    ) {
                         Ok(client) => client,
                         Err(err) => return (Some(profile), Err(err)),
                     }
@@ -4915,11 +4970,13 @@ fn apply_env_defaults(cli: &mut Cli) {
 /// [`apply_env_defaults`] — with a usage-class error (exit 2: it names
 /// a flag the caller must add) whose hint says exactly that. Pinned here
 /// in main.rs, no separate confirm.rs file.
-/// The tagDelete route client of profile `profile` (26-19): `Ok(Ok)` when
+/// The tagDelete route client of profile `profile` in WebDev project
+/// `project` (26-19): `Ok(Ok)` when
 /// the profile configures it, `Ok(Err(missing))` naming what it lacks.
 fn tag_delete_client_of(
     config: &Config,
     profile: &str,
+    project: &str,
 ) -> Result<Result<ignition_core::deploy::tag_delete::TagDeleteClient, Vec<String>>, CoreError> {
     match config
         .profiles
@@ -4927,7 +4984,7 @@ fn tag_delete_client_of(
         .map(|p| ignition_core::deploy::tag_delete::tag_delete_config(profile, p))
     {
         Some(cfg @ ignition_core::deploy::tag_delete::TagDeleteConfig::Configured { .. }) => {
-            match cfg.client(profile) {
+            match cfg.client(profile, project) {
                 Ok(client) => Ok(Ok(client)),
                 Err(CoreError::TagDeleteNotConfigured { missing, .. }) => Ok(Err(missing)),
                 Err(err) => Err(err),
@@ -4966,7 +5023,11 @@ fn rehearsal_parts(
     )?;
     let profile = target.nodes.master.profile.clone();
     let session = named_profile_client(config, &profile)?;
-    let tag_delete = tag_delete_client_of(config, &profile)?;
+    let tag_delete = tag_delete_client_of(
+        config,
+        &profile,
+        ignition_core::client::webdev::DEFAULT_PROJECT,
+    )?;
     Ok(RehearsalParts {
         env: rehearse_env.to_string(),
         target_file,

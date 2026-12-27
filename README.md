@@ -748,7 +748,7 @@ cargo test -p ignition-core --test deploy_prod_scale -- --nocapture --test-threa
 | `ign adopt [--user NAME] [--key-name NAME] [--level PATH] [--write-level PATH]... [--read-only] [--restrict-write] [--project NAME] [--testing] [--checkout DIR] [--bake FILE]` | Bootstrap a commissioned gateway to a working profile: native OIDC login → mint an Administrator-level API key (`ign-cli`, secure-connections off, idempotent by name) → merge the level root into the gateway's read permissions and exactly the write levels into its write permissions (never a bare `Authenticated`) → live-probe the fresh `name:key` for read and write (`--read-only` mints a key proven refused write; `--restrict-write` removes the bare `Authenticated` write entry) → persist (OS keyring + profile rewrite; env-var fallback prints the token exactly once) | password from `IGNITION_PASSWORD` env-only (missing → exit 3, rejected → exit 5); **mutating-verb exits** — a failed step is a hard error (doctor-shaped `steps[]` rows, SKIP = already satisfied; re-run on an adopted gateway is an all-skip no-op); a same-name key that is disabled or secure-only is a hard error (delete it and re-run); composition flags run after the key is proven: `--project` deploys the WebDev routes, `--testing` (requires `--project`) ships the Jython test framework + testing routes and asserts discover ≥1 module + a green smoke run, `--checkout DIR` lands every enabled project (scripts decoded), `--bake FILE` saves a restore-ready roaming gwbk; see the [Gateway adoption section](#gateway-adoption-ign-adopt) |
 | `ign session login [--user NAME]` | Obtain a live gateway login session through the native OIDC dance — the SAME flow `ign adopt` and the trial-reset ladder already run, exposed as JSON so a browser harness can skip the login form entirely. Returns `{cookie_name, cookie_value, csrf_token, gateway_url, storage_state}`, where `storage_state` is a ready-to-write Playwright `storageState` document (one cookie, empty origins) | **this verb emits a LIVE credential by design — that is its product**, and the exposure is disciplined: the session material (cookie value, CSRF token, `storage_state`) rides the envelope **only under the global `--json` flag**; the human render deliberately prints just the cookie NAME and the gateway URL and withholds the rest (pinned by a unit test over the pure render function, so a future edit cannot leak it silently). Password is env-only via `IGNITION_PASSWORD` (never a flag — the rig family's rule): **missing → exit 3 `password_unavailable`**, **rejected → exit 5 `auth_rejected`**, and neither refusal path emits any session material. `--user` resolves flag → `$IGNITION_USER` → `admin`. The profile resolves DEGRADED (no API token required — logging in is what happens *before* one exists). The storage-state cookie follows Playwright's rules: `domain` is the gateway host **without** its port, `path` is `/`, `httpOnly` true, `sameSite` `Strict`, `expires` `-1` (a session cookie), and `secure` true only for an `https` gateway. Consumed verbatim by the `ign e2e init` scaffold's `global-setup.mjs` |
 | `ign webdev deploy [--project NAME] [--with-script-exec] [--rotate-secret] [--with-testing] [--with-tag-delete --tag-delete-repo PATH --tag-delete-user-source NAME --tag-delete-role ROLE [--rotate-tag-delete-secret]]` | Install the CLI's own WebDev route bundle into the dedicated `ign-cli` project (default) — `tags`, `tagConfig`, `alarms`, `tagHistory` (+ `scriptExec` only with `--with-script-exec`, + `tagDelete` only with `--with-tag-delete`, + the testing bundle only with `--with-testing`) | **not `--yes`-guarded by design**: the dedicated project is CLI-OWNED — born from the first deploy zip, overwrite-REPLACED on every deploy (replace-not-merge is the contract here; user projects are never touched); every WebDev-dependent tag command (Phase 5) refuses exit 6 `routes_not_deployed` naming `ign webdev deploy` until this runs; `--with-script-exec` generates a fresh hex secret (stored in the profile config at 0600) when none exists, `--rotate-secret` regenerates unconditionally (requires `--with-script-exec`); the secret NEVER appears in any output, envelope, or log (it lives in exactly one place: the baked route zip member); `--with-testing` appends the embedded TESTING bundle (the Jython framework, the permanent `testing.__tests__` smoke sentinel, and the POST-only `testing/run`/`testing/tags` routes) — NOTE: a testing-only deploy OVERWRITES and drops `scriptExec`; compose both flags (or let `ign adopt --project … --testing` do it); `--with-tag-delete` adds the authenticated `tagDelete` route (see [tagDelete — the security posture](#tagdelete--the-security-posture)): it requires `--tag-delete-repo` (the project repo whose `deploy/project.yaml` `tag_providers` becomes the route's provider allowlist, relative to the working directory; repeat it to allow several repos' providers, the allowlist being their union), `--tag-delete-user-source` and `--tag-delete-role` (1 to 64 ASCII letters, digits, space, `_`, `-`, `.`), and each of those and `--rotate-tag-delete-secret` requires `--with-tag-delete`; its own hex secret is generated when none is stored (or on `--rotate-tag-delete-secret`) and stored at 0600 as the profile key `webdev_tag_delete_secret`, never output; like `scriptExec`, a deploy without `--with-tag-delete` removes the route, and a deploy into `ign-cli` without it (including the TUI deploy and `ign adopt --project ign-cli`) also removes the stored `webdev_tag_delete_secret` and adds a `warnings` entry naming the removal, so the profile then reads not configured; the route is rig-only in this release; a caller lacking the secret, the env pair `IGNITION_TAG_DELETE_USER_<PROFILE>` / `IGNITION_TAG_DELETE_PASSWORD_<PROFILE>` or a safe transport (https, or http to a loopback host; `ssl_verify = false` only to a loopback host) refuses exit 6 `tag_delete_not_configured` before any request; when a route secret is stored, the install first reads the live allowlist through one handshake (the stored secret and the env pair) and refuses exit 2 `invalid_input` naming any provider it would drop, before anything is stored or imported (name every repo, or run `ign webdev deploy` without `--with-tag-delete` first to replace it deliberately); when the live allowlist cannot be read it installs and adds a `warnings` entry; the install itself follows the same transport rule against the URL the import goes to, so `--with-tag-delete` over plain http to a remote host (or with `ssl_verify = false` to one) refuses `tag_delete_not_configured` before any secret is stored or sent; JSON data `{project, routes, script_exec, secret_rotated, import, tag_delete, tag_delete_secret_rotated, tag_delete_providers, warnings}` |
-| `ign webdev status [--project NAME]` | The version-handshake sweep: probe every route's version action — per-route `{route, status, deployed_version, expected_version}` | **a read — exits 0 whenever the sweep completes** (per-route degradation is DATA, the doctor precedent): `present`/`absent`/`unlicensed`/`auth_gated`/`secret_mismatch`/`version_mismatch` per route; the `ok` flag (data, not exit code) is true only when every always-on route is present with a matching version; scriptExec is probed ONLY when a secret is configured for the profile and never gates `ok` |
+| `ign webdev status [--project NAME]` | The version-handshake sweep: probe every route's version action — per-route `{route, status, deployed_version, expected_version}` | **a read — exits 0 whenever the sweep completes** (per-route degradation is DATA, the doctor precedent): `present`/`absent`/`unlicensed`/`auth_gated`/`secret_mismatch`/`version_mismatch` per route; the `ok` flag (data, not exit code) is true only when every always-on route is present with a matching version; scriptExec is probed ONLY when a secret is configured for the profile and never gates `ok`; tagDelete is probed ONLY when the profile stores `webdev_tag_delete_secret`, through the route's own `version` handshake (the stored secret and Basic of the `IGNITION_TAG_DELETE_USER_<PROFILE>` / `IGNITION_TAG_DELETE_PASSWORD_<PROFILE>` pair, never the API token, over the transport rule of [tagDelete — the security posture](#tagdelete--the-security-posture)); without the pair or a safe transport its row is `not_configured` and nothing is sent to it; it never gates `ok` either |
 | `ign tags provider list` | The gateway's tag providers: `name  enabled  tags  health` (+ `(managed)` marker) | NATIVE config-resource REST (no deployed routes needed) — the healthy seam: `metrics.tagCount` + `healthchecks.status` ride as the gateway reports them; the built-in `System` provider (and any MANAGED-type) is flagged; JSON rows carry `{name, enabled, tag_count, health, managed}` (all keys always) |
 | `ign tags provider create <NAME>` | Create a STANDARD tag provider | MVP creates the fixed STANDARD shape only (`{profile:{type:"STANDARD"}, settings:{}}` — the live-proven array-body POST); DB-backed providers are out of scope; audit-logged server-side |
 | `ign tags provider delete <NAME>` | Delete a tag provider (find → signature → delete chain) | **destructive**: exit 2 (`confirmation_required`) without `--yes` — the guard fires before ANY resolution (zero network work); a nonexistent provider exits 6 (`provider_not_found`, hint names `ign tags provider list`); the delete embeds the record's server signature on the path; audit-logged server-side |
@@ -2557,6 +2557,7 @@ followed.
 | `exclude_tag_providers` | optional list of tag provider directory names that are gateway-owned (for example `MQTT Engine`), for this environment. Unioned with the manifest's list and the built-in `System` default. It lives in the target too so that a bootstrap `deploy pull`, which has no manifest yet, skips them; see [Excluded tag providers](#excluded-tag-providers) |
 | `nodes.master`, `nodes.backup` | `master` required, `backup` optional; each has `profile` (an `ign` profile NAME, never a secret) and an optional `ssh` block. The two nodes are two gateways: `nodes.backup.profile` equal to `nodes.master.profile`, the same `local.data_dir` on both, or the same `ssh` host, port and `data_dir` on both is refused with `deploy_tree_invalid` (exit 2) when the target is read, before any gateway or host is contacted (otherwise `deploy verify --node backup` would read the master as the backup). Two different profiles that point at one URL are not detected |
 | `nodes.*.ssh` | `host`, `port`, `user`, `key_file` or `key_env` (a file path or an env var NAME, never both and never a key), `os` (`windows` or `linux`), `data_dir`, `known_hosts`, `connect_timeout_s`, `op_timeout_s` |
+| `nodes.*.ssh.read` | optional: a second login for the read-only paths, `{ user, key_file \| key_env, home }`. `user` follows the rules of `ssh.user`; `key_file` and `key_env` are as in `ssh`, never both, neither means agent auth; `home` is required, the deploy account's home directory on the host as an absolute path of the node's `os` (for example `C:\Users\deploy` or `/home/deploy`), where ign's ledger and release, tag and run records are. Unknown keys are refused. `deploy projects --check`, `--check --rollback-run` and the `--env` reads of `--rehearse` log in as this user and read the records below `home`; their scratch files stay in the read account's own home. Every writing path logs in as `ssh.user`. Without it every path logs in as `ssh.user`. The read account needs read access to the gateway's data directory and to `home/ign-deploy`; ign grants nothing |
 | `nodes.*.ssh.known_hosts` | required: a repo-relative path (no leading `/`, no `..`, no backslash) to the reviewed `known_hosts` file that pins the host key. `ign` copies it into a private temp directory and gives ssh that copy with `StrictHostKeyChecking=yes`; the runner's own `~/.ssh/known_hosts` is never read |
 | `nodes.*.ssh.connect_timeout_s` | optional, `1`..`120`, default `10`: ssh `ConnectTimeout` in seconds |
 | `nodes.*.ssh.op_timeout_s` | optional, `1`..`3600`, default `1050`: one ssh or sftp call may run this long before it is killed (`transport_failed`). The default is three times the larger p95 of a measured read and commit of a 152-file tree over the internet to a Windows host (348 s), rounded up to 30 s; a tree ten times that size needs a larger value and is not covered by the default |
@@ -3533,6 +3534,13 @@ deleted when the call set ends. The key never appears in an argument, an
 error, the JSON envelope or a log line; an unset or empty variable is exit 4
 `transport_failed` naming the variable. With neither `key_file` nor `key_env`
 the SSH agent is used.
+
+A node's optional `ssh.read` block is a second login with its own `user` and
+key, handled the same way. The read-only paths of `deploy projects` (`--check`,
+`--check --rollback-run`, and the reads of `--env` in `--rehearse`) use it for
+every ssh and sftp connection; an apply and a `--rollback-run` undo use the
+main login. Its `home` names the deploy account's home, where the read login
+reads the ledger and records the deploy account wrote.
 
 #### Windows OpenSSH hosts
 
@@ -4587,7 +4595,10 @@ does not apply to it.
 [--targets DIR]` deploys **one Ignition project from its own
 repo**, and with `--check` reports what that would do. The Commands row has
 the flag summary. `--check` sends GET requests only, creates no `.ign/`
-directory and writes nothing on the gateway or the host. Without `--check` the
+directory and writes nothing on the gateway or the host. On an ssh node whose
+target declares `ssh.read`, `--check` (with or without `--rollback-run`) and
+the reads of `--env` in `--rehearse` log in with that read login; the apply
+and the undo of `--rollback-run` log in as `ssh.user`. Without `--check` the
 verb is a guarded write ([Deploying](#deploying-a-project)). The verb is
 **not in the MCP catalog**, `--check` included.
 
@@ -6654,7 +6665,7 @@ jobs:
       master-profile: prod
       master-url: https://gateway.example.com:8043
       # Optional: read targets/<env>.yaml from the infrastructure repository.
-      targets-repository: WhiskeyHouse/whk-onprem-infra-iac
+      targets-repository: my-org/gateway-targets
       targets-ref: v2026.10.1
       targets-dir: ignition
     secrets:
@@ -6676,7 +6687,7 @@ jobs:
       runs-on: '["self-hosted", "windows", "ign-deploy"]'
       master-profile: prod
       master-url: https://gateway.example.com:8043
-      targets-repository: WhiskeyHouse/whk-onprem-infra-iac
+      targets-repository: my-org/gateway-targets
       targets-ref: v2026.10.1
       targets-dir: ignition
     secrets:
@@ -6687,7 +6698,7 @@ jobs:
 ```
 
 The three `targets-*` inputs are optional and the example shows them for
-a gateway-config repo whose targets live in `whk-onprem-infra-iac`
+a gateway-config repo whose targets live in a separate infrastructure repository
 ([`--targets DIR`](#declared-gateway-deploy-ign-deploy)). Leave `targets-repository` out and the
 workflows read `targets/<env>.yaml` from the caller repository, exactly as
 before. When it is set, the workflows check that repository out read-only into
@@ -6926,6 +6937,7 @@ jobs:
           master-profile: dev
           master-url: https://dev-gateway.example.com:8043
           ssh-key-env: DEPLOY_SSH_KEY
+          targets-repository: my-org/gateway-targets
           targets-ref: v2026.10.1
           check-token: ${{ secrets.IGN_CHECK_TOKEN_DEV }}
           check-ssh-key: ${{ secrets.IGN_CHECK_SSH_KEY }}
@@ -6948,6 +6960,7 @@ jobs:
           master-url: https://dev-gateway.example.com:8043
           ssh-key-env: DEPLOY_SSH_KEY
           artifact-sha256: ${{ needs.check-dev.outputs.artifact_sha256 }}
+          targets-repository: my-org/gateway-targets
           targets-sha: ${{ needs.check-dev.outputs.targets_sha }}
           tags-sha256: ${{ needs.check-dev.outputs.tags_sha256 }}
           master-token: ${{ secrets.IGN_MASTER_TOKEN }}
@@ -6971,6 +6984,7 @@ jobs:
           master-profile: prod
           master-url: https://gateway.example.com:8043
           ssh-key-env: DEPLOY_SSH_KEY
+          targets-repository: my-org/gateway-targets
           targets-ref: v2026.10.1
           check-token: ${{ secrets.IGN_CHECK_TOKEN_PROD }}
           check-ssh-key: ${{ secrets.IGN_CHECK_SSH_KEY }}
@@ -6993,6 +7007,7 @@ jobs:
           master-url: https://gateway.example.com:8043
           ssh-key-env: DEPLOY_SSH_KEY
           artifact-sha256: ${{ needs.check-prod.outputs.artifact_sha256 }}
+          targets-repository: my-org/gateway-targets
           targets-sha: ${{ needs.check-prod.outputs.targets_sha }}
           tags-sha256: ${{ needs.check-prod.outputs.tags_sha256 }}
           master-token: ${{ secrets.IGN_MASTER_TOKEN }}
@@ -7031,6 +7046,11 @@ What the template does:
 **Same organization: the reusable workflow.** A caller in the same organization
 or enterprise as `TheThoughtagen/ignition-cli` may instead call
 `deploy-projects.yml`, which runs the same two actions from its own commit.
+The workflow has no `project-ref` input: it checks out the commit that
+triggered the caller's run. Called on a tag push, that is the release; a caller
+that is not triggered by a tag (`workflow_dispatch` on a branch, a branch
+push) deploys the commit that triggered it, under whatever `release` name it
+passes. Call it from a tag push, or use the actions with `project-ref`.
 
 <!-- deploy-projects-same-org -->
 ```yaml
@@ -7053,6 +7073,7 @@ jobs:
       master-profile: dev
       master-url: https://dev-gateway.example.com:8043
       ssh-key-env: DEPLOY_SSH_KEY
+      targets-repository: my-org/gateway-targets
       targets-ref: v2026.10.1
     secrets: inherit
 
@@ -7070,6 +7091,7 @@ jobs:
       master-profile: prod
       master-url: https://gateway.example.com:8043
       ssh-key-env: DEPLOY_SSH_KEY
+      targets-repository: my-org/gateway-targets
       targets-ref: v2026.10.1
     secrets: inherit
 ```
@@ -7183,7 +7205,7 @@ Re-run the `v1.4.0` workflow run if it must still be deployed. The record the
 deploy writes is replaced atomically, so a torn read is not possible even when
 a check overlaps an apply.
 
-**Targets.** `targets-repository` (default `WhiskeyHouse/whk-onprem-infra-iac`),
+**Targets.** `targets-repository` (required, `owner/name`; there is no default),
 `targets-ref` (default `main`) and `targets-dir` (default
 `ignition`) name the folder that holds `targets/<env>.yaml` and the
 `known_hosts` files ([`--targets DIR`](#declared-gateway-deploy-ign-deploy)).
@@ -7200,6 +7222,21 @@ checkout is anywhere else, so a branch that moves between the check and the
 approval cannot change the host, `data_dir`, `known_hosts` pin or gateway name
 the approved artifact lands on.
 
+**The project commit.** By default the check, rehearse and apply actions check
+the project out at the commit that triggered the workflow, and the rollback
+action checks out `refs/tags/<release>`. A caller that deploys a release from a
+non-tag workflow (a `workflow_run`, a `workflow_dispatch` on the default
+branch, a schedule) would deploy the tip of the branch the workflow ran on, not
+the release, so it should pass the release commit as `project-ref` to every one
+of the four actions it uses. `project-ref` is exactly 40 lowercase hex
+characters; a branch, a tag or an abbreviated hash is refused in the action's
+first step, before anything is checked out. The project checkout then reads it
+as its `ref:`, and a step right after the checkout stops the job unless
+`git rev-parse HEAD` in the project checkout equals it. Empty (the default)
+leaves each action's checkout as it was. `release` is still required: the
+check, rehearse and apply actions give it to `ign` as `--release`, and the
+rollback action only uses it to pick the checkout when `project-ref` is empty.
+
 Inputs of the `deploy-projects-check` action:
 
 | Input | Required | Default | Meaning |
@@ -7212,9 +7249,12 @@ Inputs of the `deploy-projects-check` action:
 | `targets-token` | yes | | `IGN_TARGETS_TOKEN` |
 | `git-token` | no | empty | a token with read access to the project repo's remote over https, for `ign`'s own git reads (`IGNITION_GIT_TOKEN` in the `ign` step's environment). Empty for an ssh remote. The project checkout is always `fetch-depth: 0` |
 | `check-ssh-key` | no | empty | the check's ssh private key text (`IGN_CHECK_SSH_KEY`); never the apply key |
-| `ssh-key-env` | no | empty | the env var NAME that the target's `nodes.*.ssh.key_env` names, for example `DEPLOY_SSH_KEY`; it receives `check-ssh-key`. It must not be `PATH`, `HOME`, `BASH_ENV`, `ENV`, `IFS`, `SHELLOPTS`, `PS4`, `CDPATH`, or a name starting with `GITHUB_`, `RUNNER_`, `ACTIONS_`, `IGNITION_`, `IGN_`, `LD_` or `DYLD_` |
+| `ssh-key-env` | no | empty | the env var NAME that the target's `nodes.*.ssh.key_env` names, for example `DEPLOY_SSH_KEY`; it receives `check-ssh-key`. When `targets/<env>.yaml` declares `nodes.*.ssh.read` with a `key_env`, the key is exported under that name instead (every read login must name the same one, or the job stops), and the same refusal rules apply to it. It must not be `PATH`, `HOME`, `BASH_ENV`, `ENV`, `IFS`, `SHELLOPTS`, `PS4`, `CDPATH`, or a name starting with `GITHUB_`, `RUNNER_`, `ACTIONS_`, `IGNITION_`, `IGN_`, `LD_` or `DYLD_` |
+| `allow-downgrade` | no | `false` | exactly `true` or `false` (anything else stops the job before ign runs); `true` passes `--allow-downgrade`, so a release older than the one the gateway last received is checked as a rollback instead of refused as a downgrade. Give the check, the rehearsal and the apply of one deploy the same value |
 | `repo-dir` | no | `.` | the project repo root, relative to the project checkout |
-| `targets-repository`, `targets-ref`, `targets-dir` | no | see above | where the targets are read from |
+| `project-ref` | no | empty | the commit of the project repo to deploy: exactly 40 lowercase hex characters (see **The project commit** above). The project checkout is exactly that commit and the action stops if it lands anywhere else. Empty checks out the ref the workflow ran on |
+| `targets-repository` | yes | | `owner/name` of the repository that holds `targets/<env>.yaml` and the `known_hosts` files; there is no default |
+| `targets-ref`, `targets-dir` | no | see above | where in it the targets are read from |
 | `ssl-verify` | no | `true` | verify gateway TLS certificates |
 | `verify-attestation` | no | `false` | `true` also verifies the release asset's build-provenance attestation with `gh attestation verify` before it is extracted or run; exactly `true` or `false`; needs `gh` and a release after `v1.6.0-rc.2` |
 
@@ -7233,10 +7273,15 @@ Inputs of the `deploy-projects-apply` action:
 | `ssh-key` | no | empty | the apply's ssh private key text: the environment's `IGN_SSH_KEY`. Required when `ssh-key-env` is set |
 | `artifact-suffix` | no | empty | a discriminator for the deploy-records artifact name `ign-deploy-projects-<env>[-<suffix>]-<run id>-<attempt>`. Set a different one for each apply of the same `env` in one workflow run (two projects, two `repo-dir`s, a matrix): the artifact upload rejects a second artifact with the same name. Empty, or 1 to 40 letters, digits, `.`, `_` or `-`, starting with a letter or digit |
 | `ssh-key-env` | no | empty | the env var NAME that the target's `nodes.*.ssh.key_env` names, for example `DEPLOY_SSH_KEY`; it receives `ssh-key`. It must not be `PATH`, `HOME`, `BASH_ENV`, `ENV`, `IFS`, `SHELLOPTS`, `PS4`, `CDPATH`, or a name starting with `GITHUB_`, `RUNNER_`, `ACTIONS_`, `IGNITION_`, `IGN_`, `LD_` or `DYLD_` |
-| `repo-dir`, `targets-repository`, `targets-dir` | no | as for the check | the project repo root and where the targets are read from |
+| `allow-downgrade` | no | `false` | as for the check action: `true` passes `--allow-downgrade` to the apply, which then deploys a release older than the one the gateway last received (a rollback to an older release); refused before anything is applied unless exactly `true` or `false` |
+| `targets-repository` | yes | | as for the check |
+| `repo-dir`, `targets-dir` | no | as for the check | the project repo root and where the targets are read from |
+| `project-ref` | no | empty | as for the check action: the 40 lowercase hex commit of the project repo to deploy, or empty |
 | `designers-timeout` | no | `600` | seconds to wait for open Designer sessions, 1 to 86400 |
 | `ssl-verify` | no | `true` | verify gateway TLS certificates |
 | `verify-attestation` | no | `false` | as for the check action |
+| `rehearsal-id` | with `rehearsal-artifact` | empty | the id of a green rehearsal of the same inputs (`YYYYMMDDTHHMMSSZ-` and six lowercase hex characters, for example `20261015T142233Z-a1b2c3`, the id a `--rehearse` run prints), given to `ign` as `--rehearsal`. A target that declares `require_rehearsal: true` refuses a tag-owning apply without one (`rehearsal_required`, exit 2), and a record that is red or whose hashes or `ign` version differ from this apply's is `rehearsal_stale` (exit 6); both leave the gateway untouched. Any other value fails the action before `ign` runs |
+| `rehearsal-artifact` | with `rehearsal-id` | empty | a directory on the runner (a relative path is relative to the workspace) holding the rehearsal run's artifact: its `deploy/` tree, with `deploy/<gateway>/rehearsals/<rehearsal-id>.json` at the paths `ign` wrote below `.ign/`. Only `deploy/` is copied, into `.ign/deploy` of the project repo (`repo-dir`), before `ign` runs; the rest of the directory is not. The action fails before `ign` runs, with nothing applied, when that record is missing, when the tree holds a symlink, or when only one of `rehearsal-id` and `rehearsal-artifact` is given |
 
 The check action outputs `artifact_sha256`, `action`, `targets_sha` and
 `tags_sha256` (empty for a project that owns no tag providers; a `data.tags`
@@ -7246,8 +7291,259 @@ outputs `outcome` and `run_id`. `outcome` is one of `created`, `imported`,
 `tags_rolled_back`, `rolled_back` and `applied_backup_unsynced` (exit 6
 verdicts; the job fails), `rollback_failed` (the job fails), or a refusal
 such as `tag_removal_refused`, `tags_hash_missing`, `destructive_refused`,
-`git_work_refused`, `git_sync_hazard_refused`, `hash_mismatch` or
-`plan_stale`.
+`git_work_refused`, `git_sync_hazard_refused`, `rehearsal_required`,
+`rehearsal_stale`, `hash_mismatch` or `plan_stale`. When the `ign` step did
+not return, the outcome is split on the marker the step touches right before
+`ign` runs: `not_started` (a step before `ign` failed or was cancelled; nothing
+was written and `run_id` is empty) or `not_finished` (`ign` started and the job
+was cancelled or killed; the gateway may be partly changed, so do not re-run).
+For `not_finished`, `run_id` is the single run directory written after the
+marker, the run to undo with the rollback action (`--rollback-run`); it is
+empty when there is not exactly one. The rehearse action's headline makes the
+same split. A self-hosted runner keeps its files between runs, so the apply,
+rehearse and rollback actions each start by removing their own state below
+`RUNNER_TEMP` (`ign-out` and `ign-artifacts`) and minting a nonce for the
+invocation; the run step writes the nonce into its start marker, and the stage
+and report steps count the marker only when it holds that nonce and the run
+step was not skipped. A marker or run directory an earlier invocation left
+behind therefore never makes a run `not_finished` or names its run id.
+
+**Rehearsing before the apply.** The `deploy-projects-rehearse` action runs
+`ign deploy projects --env <env> --release <release> --rehearse <rehearsal-env>
+--yes --json` ([Rehearsing a run](#rehearsing-a-run)): it reads the production
+environment `env` with GET requests, writes to the rehearsal gateway only, and
+uploads the rehearsal record for the apply action. It takes no
+`artifact-sha256` and does not pass `--check`: a rehearsal is not an apply, and
+it never passes `--allow-destructive` or `--allow-manual-undo`. Run it in a job
+without `environment:`, after the check job, and give it the check's
+`targets_sha` as `targets-ref`, so the rehearsal reads the targets the apply
+will. Its two gateway tokens are `check-token`, the read-only token of `env`'s
+gateway, and `rehearsal-token`, a token for the disposable rehearsal gateway
+that the run wipes and re-seeds, never one of `env`'s. One generated
+`config.toml` holds both profiles, each with a URL and its own TLS flag and no
+token; the tokens reach `ign` only as `IGNITION_TOKEN_<UPPER(profile)>` in the
+environment of the `ign` step.
+
+Inputs of the `deploy-projects-rehearse` action:
+
+| Input | Required | Default | Meaning |
+|-------|----------|---------|---------|
+| `env`, `ign-version`, `release`, `master-profile`, `master-url` | yes | | as for the check action; `env` is the production environment that is rehearsed, and it is only read |
+| `check-token` | yes | | the read-only gateway token of `env`'s gateway, as for the check action |
+| `rehearsal-env` | yes | | the rehearsal target, `targets/<rehearsal-env>.yaml` below `targets-dir` (it declares `rehearsal: true`); it must differ from `env` |
+| `rehearsal-profile`, `rehearsal-url` | yes | | the profile name that target's `nodes.master` names, and its gateway URL; the profile must differ from `master-profile` (the two map to different `IGNITION_TOKEN_` variables) |
+| `rehearsal-token` | yes | | the API token of the rehearsal gateway |
+| `rehearsal-ssl-verify` | no | `true` | verify the rehearsal gateway's TLS certificate (exactly `true` or `false`); `ssl-verify` is for `env`'s gateway |
+| `allow-first-change` | no | empty | a reason, given to `ign` as `--allow-first-change`, to rehearse a project's first tag change when it has no release record. Empty passes nothing; it must not start with `-` |
+| `tag-delete-user`, `tag-delete-password` | both or neither | empty | the user and password `ign` sends (HTTP Basic) to the rehearsal gateway's `tagDelete` route, so a rehearsal can delete the tags a release removes. With them the action runs `ign --profile <rehearsal-profile> webdev deploy --with-tag-delete` before the rehearsal, checks that `ign webdev status` shows `tagDelete` present, and exports `IGNITION_TAG_DELETE_USER_<UPPER(rehearsal-profile)>` and `IGNITION_TAG_DELETE_PASSWORD_<UPPER(rehearsal-profile)>` for that install and for the `--rehearse` run, never for `master-profile`. Pass a secret as the password; it is masked and never printed. Empty (the default) changes nothing: no route is installed and no pair reaches `ign`. The rehearsal gateway must be reached over https, or over http to a loopback host, and `rehearsal-ssl-verify: false` only to a loopback host; anything else fails before `ign` runs |
+| `tag-delete-repo` | no | the project repo | the repo or repos, one path per line and relative to the workspace (the project is checked out at `project/`), whose `deploy/project.yaml` `tag_providers` become the route's provider allowlist, each passed as `--tag-delete-repo`; empty means `project/<repo-dir>` |
+| `tag-delete-user-source`, `tag-delete-role` | with `tag-delete-user` | empty | the user source of `tag-delete-user` and the role the route requires, passed as `--tag-delete-user-source` and `--tag-delete-role` (1 to 64 letters, digits, space, `_`, `-`, `.`); set without `tag-delete-user` they fail the job |
+| `artifact-suffix` | no | empty | a discriminator for the artifact name, as for the apply action. Set a different one for each rehearsal of the same `env` in one workflow run |
+| `targets-token` | yes | | `IGN_TARGETS_TOKEN` |
+| `git-token` | no | empty | as for the check action |
+| `check-ssh-key`, `ssh-key-env` | no | empty | as for the check action: the key is exported under the read login's `key_env` of `targets/<env>.yaml` when it declares one, else under `ssh-key-env`. It is also exported under `ssh-key-env` when that is set, for the rehearsal target when it is an ssh node. Never the apply key |
+| `allow-downgrade` | no | `false` | as for the check action: `true` passes `--allow-downgrade` to `--rehearse`, so a downgrade is rehearsed before its apply |
+| `targets-repository` | yes | | as for the check |
+| `repo-dir`, `targets-ref`, `targets-dir` | no | as for the check | the project repo root and where the targets are read from |
+| `project-ref` | no | empty | as for the check action: the 40 lowercase hex commit of the project repo to deploy, or empty |
+| `ssl-verify` | no | `true` | verify `env`'s gateway TLS certificate |
+| `verify-attestation` | no | `false` | as for the check action |
+
+The action outputs `rehearsal_id` (`data.rehearsal.id`, checked against the
+shape `ign` mints before it is an output: `YYYYMMDDTHHMMSSZ-` and six lowercase
+hex characters), `verdict` (`green` or `red`), `failed_at` (`seed`, `forward`
+or `rollback` for a red rehearsal, empty for a green one), `tags_sha256`
+(`data.rehearsal.tags_sha256`, 64 lowercase hex; compare it with the check's
+`tags_sha256`) and `artifact_name`.
+
+**The job result.** The job succeeds for a green rehearsal only: exit 0,
+`data.ok` true, verdict `green`, an id of that shape, a `tags_sha256`, and the
+record in the artifact. A red rehearsal (exit 6, `data.slug`
+`deploy_rehearsal_red`) fails the job with the headline `rehearsal red at
+<failed_at>` after the artifact is uploaded; its outputs are still set (verdict
+`red`, `failed_at`) for a later job that always runs, and an apply that names
+its record is refused `rehearsal_stale`. The upload runs only after a clean
+stage (`steps.stage.outcome == 'success'`), whatever the verdict. A stage that
+refuses, or fails in any other way, removes its staging directory, so nothing
+is uploaded, and the report then sets no `verdict` and no `rehearsal_id` and
+fails the job: a refused or partial staging directory never becomes an
+artifact the apply job could trust. Any other failure says that the
+production gateway was not written.
+
+**The artifact.** `ign-rehearsal-<env>[-<suffix>]-<run id>-<attempt>` (the
+output `artifact_name`) holds these files and nothing else; the stage step
+fails, removes the staging directory, and nothing is uploaded, when anything
+else is in it:
+
+- `deploy/<gateway>/rehearsals/<rehearsal id>.json`, the record, at the path
+  `ign` wrote it below `.ign/`;
+- `rehearsal-run/run.json`, `rehearsal-run/result.json` and
+  `rehearsal-run/events.ndjson`, the rehearsal's run directory
+  (`.ign/deploy/<rehearsal gateway>/<rehearsal id>/`) without its tag
+  pre-images and plan; they are not below `deploy/`, so the apply never copies
+  them into its `.ign/`;
+- `rehearse.stdout.json` and `rehearse.stderr.json`, `ign`'s two envelopes, at
+  the root.
+
+**The hand-over to the apply action.** The apply job downloads the artifact and
+gives the apply action its directory as `rehearsal-artifact` and the output
+`rehearsal_id` as `rehearsal-id`. The apply action looks for
+`deploy/<gateway>/rehearsals/<rehearsal-id>.json` in that directory and copies
+only `deploy/` into `.ign/deploy` of the project repo, so the record lands where
+`ign --rehearsal` reads it and nothing else does:
+
+```yaml
+  rehearse-prod:
+    needs: check-prod
+    runs-on: [self-hosted, windows, ign-deploy-prod]
+    outputs:
+      rehearsal_id: ${{ steps.rehearse.outputs.rehearsal_id }}
+      artifact_name: ${{ steps.rehearse.outputs.artifact_name }}
+    steps:
+      - id: rehearse
+        uses: TheThoughtagen/ignition-cli/.github/actions/deploy-projects-rehearse@<release tag>
+        with:
+          env: prod
+          ign-version: v1.6.0
+          release: ${{ github.ref_name }}
+          master-profile: prod
+          master-url: https://gateway.example.com:8043
+          check-token: ${{ secrets.IGN_CHECK_TOKEN_PROD }}
+          rehearsal-env: rehearsal
+          rehearsal-profile: rehearsal
+          rehearsal-url: https://rehearsal.example.com:8043
+          rehearsal-token: ${{ secrets.IGN_REHEARSAL_TOKEN }}
+          targets-repository: my-org/gateway-targets
+          targets-ref: ${{ needs.check-prod.outputs.targets_sha }}
+          targets-token: ${{ secrets.IGN_TARGETS_TOKEN }}
+
+  apply-prod:
+    needs: [check-prod, rehearse-prod]
+    runs-on: [self-hosted, windows, ign-deploy-prod]
+    environment: prod
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.rehearse-prod.outputs.artifact_name }}
+          path: ${{ runner.temp }}/rehearsal
+      - uses: TheThoughtagen/ignition-cli/.github/actions/deploy-projects-apply@<release tag>
+        with:
+          # ... the apply inputs as above, and:
+          rehearsal-id: ${{ needs.rehearse-prod.outputs.rehearsal_id }}
+          rehearsal-artifact: ${{ runner.temp }}/rehearsal
+```
+
+**Undoing an apply.** The `deploy-projects-rollback` action runs
+`ign deploy projects --env <env> --rollback-run <run-id> --repo <project>
+--targets <targets> --yes --json` (`--rollback-run`, see `deploy projects`,
+**Undoing a run**): it undoes the latest tag-owning run of the project on that
+gateway from the copy the gateway host keeps, so that the owned tags, their
+groups, the provider settings, the tag records and the project are back at that
+run's pre-image. Use it when post-deploy checks reject an apply that ended
+`applied`, or to retry an apply that ended `rollback_failed` or was refused
+`deploy_journal_present`. Run it in a job that holds the apply's write secrets
+(the same `environment:`), after the apply job, with the `targets_sha` the
+check job reported. It passes no hash, no `--check`, no `--designers` and none
+of the allow flags: an open Designer session that the undo would have to import
+over refuses it (`deploy_preflight_failed`), and a person closes it and runs the
+action again.
+
+`release` is not passed to `ign`: `--rollback-run` takes no `--release`. It
+selects the project checkout (`refs/tags/<release>`, full history), so that
+`--repo` holds the tree of the release being undone, which `ign` reads for
+`deploy/project.yaml` and the owned tag files; `--targets` is the targets
+checkout at `targets-sha`. Both are needed: `--rollback-run` accepts and reads
+`--repo` and `--targets` exactly as a deploy does.
+
+Inputs of the `deploy-projects-rollback` action:
+
+| Input | Required | Default | Meaning |
+|-------|----------|---------|---------|
+| `env`, `ign-version`, `master-profile`, `master-url` | yes | | as for the apply action; `env` is the environment the apply ran on |
+| `release` | yes | | the release tag of the run being undone, for example `github.ref_name`. Without `project-ref` it is checked out; with `project-ref` that commit is checked out instead and `release` only names the run in the log and the summary. It is never given to `ign` |
+| `run-id` | yes | | the `ign` run id of the apply to undo (`YYYYMMDDTHHMMSSZ-` and six lowercase hex characters, for example `20261015T142233Z-a1b2c3`): the apply action's `run_id` output, or the run id a `deploy_journal_present` refusal names. The host keeps the pre-image of the latest tag-owning run of the project only, so any other id is `deploy_run_invalid`. A value of another shape fails the action before anything is checked out |
+| `master-token` | yes | | the write-capable gateway token: the environment's `IGN_MASTER_TOKEN` |
+| `backup-profile`, `backup-url`, `backup-token` | for a pair target | empty | as for the apply action. An undo always owns tags, so on a target that declares `nodes.backup` the action fails before `ign` runs, with nothing undone, unless all three are given |
+| `targets-token` | yes | | `IGN_TARGETS_TOKEN` |
+| `targets-sha` | yes | | the commit of `targets-repository` the apply read: the check job's `targets_sha` output (40 lowercase hex). The action reads the targets at exactly this commit and stops if the checkout is anywhere else |
+| `ssh-key`, `ssh-key-env` | no | empty | as for the apply action |
+| `targets-repository` | yes | | as for the apply |
+| `repo-dir`, `targets-dir` | no | as for the apply | the project repo root and where the targets are read from |
+| `project-ref` | no | empty | as for the check action: the 40 lowercase hex commit of the project repo to deploy. Set, the project checkout is exactly that commit; empty keeps `refs/tags/<release>` |
+| `ssl-verify` | no | `true` | verify gateway TLS certificates |
+| `verify-attestation` | no | `false` | as for the check action |
+| `artifact-suffix` | no | empty | a discriminator for the artifact name below, as for the apply action. Set a different one for each undo of the same `env` in one workflow run |
+
+There is no `git-token`: `--rollback-run` reads the gateway host's copy of the
+run and the gateway's own `.git`, not the project's remote.
+
+The action outputs `outcome` and `recovery`. `outcome` is `rolled_back` or
+`tags_rolled_back` for a verified undo (the job succeeds), `rollback_failed`,
+`deploy_run_invalid` or `deploy_journal_present` for `ign`'s error of that
+code, or `preflight_failed`, `refused`, `error`, `unparsed`, `unexpected`,
+`not_started` or `not_finished` (the job fails). `recovery` is the stderr
+`error.message` of `ign` when the code is `rollback_failed`,
+`deploy_run_invalid` or `deploy_journal_present`, on one line, and empty
+otherwise: for `rollback_failed` it lists what is left to put back by hand from
+the pre-images the host keeps; for `deploy_journal_present` it names the run
+whose journal is on the host, which is the `run-id` to undo. It is set through
+`core.setOutput`, which writes `$GITHUB_OUTPUT` with a random delimiter, and
+holds only what `ign` printed: no token reaches the report step.
+
+**The job result.** The job succeeds for a verified undo only. `ign` reports it
+as exit 6 with a success envelope whose `data` is the verdict, `data.ok` false,
+`data.slug` `deploy_rolled_back` and `data.outcome` `rolled_back` (the project
+was imported back) or `tags_rolled_back` (it was not touched), the same verdict
+an automatic rollback ends with; the action takes that, and nothing else, as
+success, and the headline says the pre-image of that run is back. A backup that
+did not converge afterwards is a warning in the summary and an annotation, and
+the job still succeeds: the master is restored and verified. Every other result
+fails the job with a headline that says a person must recover: `rollback_failed`
+(the undo did not finish, the gateway is partly restored, the host journal
+stays; do not re-run before what `recovery` lists is put back), `deploy_run_invalid`
+and `deploy_journal_present` (the undo did not start), a preflight or exit 2
+refusal (it did not start), any other error or an unreadable result (the
+gateway may be partly restored), exit 0 (never expected), and a step before
+`ign` that failed (`not_started`) or an `ign` that did not return
+(`not_finished`).
+
+**The artifact.** `ign-rollback-<env>[-<suffix>]-<workflow run id>-<attempt>`
+holds these files and nothing else; the stage step fails, removes its staging
+directory, and nothing is uploaded, when anything else is in it:
+
+- `rollback-run/run.json`, `rollback-run/result.json` and
+  `rollback-run/events.ndjson`, the undo's own run directory
+  (`.ign/deploy/<gateway>/<undo run id>/`), without its pre-images or exports;
+- `rollback.stdout.json` and `rollback.stderr.json`, `ign`'s two envelopes, at
+  the root.
+
+The upload runs only after a clean stage (`steps.stage.outcome == 'success'`),
+whatever `ign` returned. A stage that refuses, or fails in any other way,
+removes its staging directory, so nothing is uploaded: a refused or partial
+staging directory never becomes an artifact. That is a warning, never a red
+job, when the undo itself was verified.
+
+```yaml
+  rollback-prod:
+    needs: [check-prod, apply-prod, postcheck-prod]
+    if: ${{ always() && needs.apply-prod.result == 'success' && needs.postcheck-prod.result == 'failure' }}
+    runs-on: [self-hosted, windows, ign-deploy-prod]
+    environment: prod
+    steps:
+      - uses: TheThoughtagen/ignition-cli/.github/actions/deploy-projects-rollback@<release tag>
+        with:
+          env: prod
+          ign-version: v1.6.0
+          release: ${{ github.ref_name }}
+          # the apply job exports the apply action's run_id output
+          run-id: ${{ needs.apply-prod.outputs.run_id }}
+          master-profile: prod
+          master-url: https://gateway.example.com:8043
+          targets-repository: my-org/gateway-targets
+          targets-sha: ${{ needs.check-prod.outputs.targets_sha }}
+          master-token: ${{ secrets.IGN_MASTER_TOKEN }}
+          targets-token: ${{ secrets.IGN_TARGETS_TOKEN }}
+```
 
 Inputs of the `deploy-projects.yml` workflow (same-organization form):
 
@@ -7261,7 +7557,8 @@ Inputs of the `deploy-projects.yml` workflow (same-organization form):
 | `backup-profile`, `backup-url` | for a pair target | empty | profile name and gateway URL of the backup, passed to the apply with the `IGN_BACKUP_TOKEN` secret, as for the apply action; the apply job fails first when `backup-profile` is set and that secret is empty |
 | `runs-on` | no | `'["self-hosted"]'` | a JSON list of runner labels; include a label only the deploy runner carries, for example `'["self-hosted", "windows", "ign-deploy-dev"]'` |
 | `repo-dir` | no | `.` | the project repo root, relative to the project checkout |
-| `targets-repository`, `targets-ref`, `targets-dir` | no | see above | where the targets are read from |
+| `targets-repository` | yes | | `owner/name` of the repository that holds `targets/<env>.yaml` and the `known_hosts` files; there is no default |
+| `targets-ref`, `targets-dir` | no | see above | where in it the targets are read from |
 | `designers-timeout` | no | `600` | seconds to wait for open Designer sessions, 1 to 86400 |
 | `ssl-verify` | no | `true` | verify gateway TLS certificates |
 | `ssh-key-env` | no | empty | the env var NAME that the target's `nodes.*.ssh.key_env` names, for example `DEPLOY_SSH_KEY`; it receives `IGN_CHECK_SSH_KEY` in the check and `IGN_SSH_KEY` in the apply. It must not be `PATH`, `HOME`, `BASH_ENV`, `ENV`, `IFS`, `SHELLOPTS`, `PS4`, `CDPATH`, or a name starting with `GITHUB_`, `RUNNER_`, `ACTIONS_`, `IGNITION_`, `IGN_`, `LD_` or `DYLD_` |
@@ -7316,8 +7613,11 @@ the tag-delete route on the target. The apply action does not pass
 or a recorded tag group fails the job as `tag_removal_refused` (gate
 `tag_removal`) with nothing
 written, until the removal is reverted in the repo or applied outside CI under
-review. Neither the actions nor the workflow pass `--allow-downgrade`,
-`--allow-first-change` or `--allow-release-drift`: a downgrade, a first change
+review. The check, rehearse and apply actions pass `--allow-downgrade` only
+when their `allow-downgrade` input is `true`; the `deploy-projects.yml`
+workflow never passes it. No action or workflow passes
+`--allow-first-change` (outside the rehearse action's input) or
+`--allow-release-drift`. Without those flags a downgrade, a first change
 to a project, the first `ign` deploy of an owned tag provider that adds or
 changes tags, or a deploy over live files or tags that equal neither the
 previous release nor this one (release drift, see `deploy projects`), is
